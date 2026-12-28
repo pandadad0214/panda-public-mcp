@@ -1,0 +1,12 @@
+{
+  "name": "panda-public-mcp",
+  "version": "0.1.0",
+  "private": false,
+  "description": "Free, keyless remote MCP server (Streamable HTTP) for official US public data, academic citation checks, email DNS security, and hidden AI instruction scanning.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev"
+  }
+}
