@@ -58,14 +58,14 @@ const TOOLS = [
     },
   },
   {
-    name: "lookup_hts_tariff",
-    description: "Look up US Harmonized Tariff Schedule (HTS) codes and import duty rates from the official USITC REST API.",
+    name: "search_academic_papers",
+    description: "Search peer-reviewed academic papers and open-access research via the official Crossref API, returning DOIs, authors, publication year, citation counts, and retraction flags.",
     annotations: { readOnlyHint: true, openWorldHint: true },
     inputSchema: {
       type: "object",
       properties: {
-        query: { type: "string", description: "HTS code (e.g. '8541.43') or product keyword (e.g. 'solar cells', 'coffee')" },
-        limit: { type: "number", description: "Max rows to return (1-20, default: 10)" },
+        query: { type: "string", description: "Research topic, keyword, or paper title (e.g. 'prompt injection defense', 'CRISPR off-target')" },
+        limit: { type: "number", description: "Max results (1-20, default: 10)" },
       },
       required: ["query"],
     },
@@ -268,25 +268,28 @@ async function handleSearchFederalRegister(args: any) {
   };
 }
 
-async function handleLookupHtsTariff(args: any) {
+async function handleSearchAcademicPapers(args: any) {
   const query = String(args?.query || "").trim();
   if (!query) throw new Error("'query' is required.");
   const limit = clamp(args?.limit, 1, 20, 10);
-  const data = await fetchJson(`https://hts.usitc.gov/reststop/search?keyword=${encodeURIComponent(query)}`);
-  const rows = (Array.isArray(data) ? data : []).slice(0, limit).map((r: any) => ({
-    htsno: r.htsno || null,
-    description: r.description || null,
-    general_rate: r.general || null,
-    special_rate: r.special || null,
-    column2_rate: r.other || null,
-    units: r.units || [],
+  const data = await fetchJson(`https://api.crossref.org/works?query=${encodeURIComponent(query)}&rows=${limit}&mailto=support@pandafederation.com`);
+  const papers = (data?.message?.items || []).slice(0, limit).map((w: any) => ({
+    title: w.title?.[0] || null,
+    doi: w.DOI || null,
+    url: w.URL || (w.DOI ? `https://doi.org/${w.DOI}` : null),
+    year: w.issued?.["date-parts"]?.[0]?.[0] || null,
+    cited_by_count: w["is-referenced-by-count"] ?? 0,
+    is_retracted: Boolean((w["update-to"] || []).some((u: any) => /retract/i.test(String(u.type || ""))) || /retracted/i.test(w.title?.[0] || "")),
+    authors: (w.author || []).slice(0, 5).map((a: any) => [a.given, a.family].filter(Boolean).join(" ")).filter(Boolean),
+    venue: w["container-title"]?.[0] || null,
   }));
   return {
     query,
-    total_returned: rows.length,
-    results: rows,
-    source: "Official USITC HTS REST API (hts.usitc.gov)",
-    free_browser_tool: "https://pandafederation.com/tools/hts-tariff-lookup/",
+    total_count: data?.message?.["total-results"] ?? papers.length,
+    returned: papers.length,
+    papers,
+    source: "Crossref Official API (api.crossref.org)",
+    free_browser_tool: "https://pandafederation.com/tools/citation-checker/",
   };
 }
 
@@ -463,7 +466,7 @@ async function runTool(name: string, args: any) {
     case "check_citation": return await handleCheckCitation(args);
     case "search_federal_grants": return await handleSearchFederalGrants(args);
     case "search_federal_register": return await handleSearchFederalRegister(args);
-    case "lookup_hts_tariff": return await handleLookupHtsTariff(args);
+    case "search_academic_papers": return await handleSearchAcademicPapers(args);
     case "audit_email_security": return await handleAuditEmailSecurity(args);
     case "scan_hidden_ai_instructions": return handleScanHiddenAi(args);
     case "search_us_product_recalls": return await handleSearchProductRecalls(args);
@@ -488,7 +491,7 @@ const LANDING_HTML = `<!doctype html>
 <style>body{font-family:system-ui,-apple-system,sans-serif;max-width:760px;margin:40px auto;padding:0 20px;line-height:1.6;color:#111}code,pre{background:#f4f4f6;padding:2px 6px;border-radius:4px}pre{padding:14px;overflow:auto}a{color:#0b57d0}</style>
 </head><body>
 <h1>Panda Federation Public Remote MCP Server</h1>
-<p><strong>What it is:</strong> A free, keyless Streamable HTTP MCP server exposing 8 read-only public-data tools backed by official free APIs (Crossref, OpenAlex, Grants.gov, FederalRegister.gov, USITC HTS, Cloudflare DoH, CPSC, NHTSA) plus pure-JS hidden AI instruction scanning.</p>
+<p><strong>What it is:</strong> A free, keyless Streamable HTTP MCP server exposing 8 read-only public-data tools backed by official free APIs (Crossref, OpenAlex, Grants.gov, FederalRegister.gov, Cloudflare DoH, CPSC, NHTSA) plus pure-JS hidden AI instruction scanning.</p>
 <p><strong>What it is not:</strong> Not a paid SaaS, not an API proxy for private accounts, and does not require an Apify token or signup.</p>
 <p><strong>MCP Endpoint (Streamable HTTP):</strong> <code>https://mcp.pandafederation.com/mcp</code></p>
 <p><strong>Full documentation &amp; client configs:</strong> <a href="https://pandafederation.com/mcp/remote/">pandafederation.com/mcp/remote/</a></p>
