@@ -1,10 +1,12 @@
+import { compareTitles, detectCrossrefRetraction, parseRetryAfter } from "./citation.ts";
+
 // Panda Federation Public Remote MCP Server (Streamable HTTP, $0 free, 100% keyless)
 // Calls only official, free, unauthenticated public APIs + pure-JS analysis.
 // Zero private tokens, zero paid services, zero user tracking.
 
 const SERVER_INFO = {
   name: "panda-public-mcp",
-  version: "0.2.0",
+  version: "0.2.1",
 };
 
 const SUPPORTED_PROTOCOL = "2025-03-26";
@@ -97,7 +99,7 @@ const TOOLS = [
   {
     name: "check_citation",
     description: "Verify an academic DOI or paper title against official Crossref and OpenAlex APIs to detect AI-hallucinated, miscited, or retracted references.",
-    annotations: { readOnlyHint: true, openWorldHint: true },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     inputSchema: {
       type: "object",
       properties: {
@@ -109,7 +111,7 @@ const TOOLS = [
   {
     name: "search_federal_grants",
     description: "Search open US federal grant opportunities from the official Grants.gov API.",
-    annotations: { readOnlyHint: true, openWorldHint: true },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     inputSchema: {
       type: "object",
       properties: {
@@ -123,7 +125,7 @@ const TOOLS = [
   {
     name: "search_federal_register",
     description: "Search official US Federal Register rules, proposed rules, and agency notices (FederalRegister.gov API).",
-    annotations: { readOnlyHint: true, openWorldHint: true },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     inputSchema: {
       type: "object",
       properties: {
@@ -137,7 +139,7 @@ const TOOLS = [
   {
     name: "search_academic_papers",
     description: "Search peer-reviewed academic papers and open-access research via the official Crossref API, returning DOIs, authors, publication year, citation counts, and retraction flags.",
-    annotations: { readOnlyHint: true, openWorldHint: true },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     inputSchema: {
       type: "object",
       properties: {
@@ -150,7 +152,7 @@ const TOOLS = [
   {
     name: "audit_email_security",
     description: "Audit a domain's SPF, DMARC, MX, and common DKIM DNS records using Cloudflare DNS-over-HTTPS, returning an A-F grade and plain-English fixes.",
-    annotations: { readOnlyHint: true, openWorldHint: true },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     inputSchema: {
       type: "object",
       properties: {
@@ -162,7 +164,7 @@ const TOOLS = [
   {
     name: "scan_hidden_ai_instructions",
     description: "Scan pasted HTML or plain text for hidden AI prompt-injection tricks: zero-width characters, Unicode tag characters, CSS-hidden text, HTML comments, and override phrases.",
-    annotations: { readOnlyHint: true, openWorldHint: false },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     inputSchema: {
       type: "object",
       properties: {
@@ -174,7 +176,7 @@ const TOOLS = [
   {
     name: "search_us_product_recalls",
     description: "Search official US CPSC consumer product recalls (saferproducts.gov) by keyword.",
-    annotations: { readOnlyHint: true, openWorldHint: true },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     inputSchema: {
       type: "object",
       properties: {
@@ -187,7 +189,7 @@ const TOOLS = [
   {
     name: "decode_vin_recalls",
     description: "Decode a 17-character US VIN using official NHTSA vPIC API and fetch open safety recalls from NHTSA Recalls API.",
-    annotations: { readOnlyHint: true, openWorldHint: true },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     inputSchema: {
       type: "object",
       properties: {
@@ -199,7 +201,7 @@ const TOOLS = [
   {
     name: "search_usgs_earthquakes",
     description: "Query recent earthquakes from the official USGS Earthquake Hazards GeoJSON API with stable event IDs, updated timestamps, coordinates, depth, and automatic/reviewed status for agent monitoring and deduplication.",
-    annotations: { readOnlyHint: true, openWorldHint: true },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     inputSchema: {
       type: "object",
       properties: {
@@ -478,20 +480,6 @@ const TOOL_EXAMPLES: Record<string, { example_input: Record<string, unknown>; ex
   }
 };
 
-function parseRetryAfter(headerValue: string | null): { raw: string | null; seconds: number | null } {
-  if (!headerValue) return { raw: null, seconds: null };
-  const trimmed = headerValue.trim();
-  if (!trimmed) return { raw: null, seconds: null };
-  if (/^d+$/.test(trimmed)) {
-    return { raw: trimmed, seconds: Number(trimmed) };
-  }
-  const parsedMs = Date.parse(trimmed);
-  if (Number.isFinite(parsedMs)) {
-    return { raw: trimmed, seconds: Math.max(0, Math.ceil((parsedMs - Date.now()) / 1000)) };
-  }
-  return { raw: trimmed, seconds: null };
-}
-
 async function fetchJson(url: string, init?: RequestInit, timeoutMs = UPSTREAM_TIMEOUT_MS): Promise<any> {
   const host = new URL(url).hostname;
   const ctrl = new AbortController();
@@ -658,6 +646,8 @@ async function handleCheckCitation(args: any) {
     { doi: rawDoi.toLowerCase(), title: rawTitle.toLowerCase() },
     async () => {
       const out: any = { query: { doi: rawDoi || null, title: rawTitle || null }, sources: {}, verdict: "CHECK" };
+      let crFound = false;
+      let crRateLimitErr: McpToolError | null = null;
 
       if (rawDoi) {
         try {
@@ -665,51 +655,214 @@ async function handleCheckCitation(args: any) {
             `https://api.crossref.org/works/${encodeURIComponent(rawDoi)}?mailto=${encodeURIComponent(CROSSREF_MAILTO)}`,
           );
           const m = cr?.message || {};
-          const retracted = Boolean(
-            (m["update-to"] || []).some((u: any) => /retract/i.test(String(u.type || ""))) ||
-            /retracted/i.test((m.title?.[0] || ""))
-          );
+          const retr = detectCrossrefRetraction(m);
+          const officialTitle = m.title?.[0] || null;
+          crFound = true;
           out.sources.crossref = {
             found: true,
-            doi: m.DOI,
-            title: m.title?.[0] || null,
+            doi: m.DOI || rawDoi,
+            title: officialTitle,
             authors: (m.author || []).slice(0, 6).map((a: any) => [a.given, a.family].filter(Boolean).join(" ")),
             year: m.issued?.["date-parts"]?.[0]?.[0] || null,
             venue: m["container-title"]?.[0] || null,
-            retracted,
-            url: m.URL || `https://doi.org/${m.DOI}`,
+            retracted: retr.retracted,
+            is_retraction_notice: retr.is_retraction_notice,
+            retraction_notices: retr.notices,
+            url: m.URL || `https://doi.org/${m.DOI || rawDoi}`,
           };
-          out.verdict = retracted ? "RETRACTED" : "OK";
+
+          if (rawTitle && officialTitle) {
+            const titleCheck = compareTitles(rawTitle, officialTitle);
+            out.title_check = titleCheck;
+            if (retr.retracted) {
+              out.verdict = "RETRACTED";
+              if (!titleCheck.match) {
+                out.title_mismatch = true;
+                out.warning = `DOI resolves to a retracted work whose official title ("${officialTitle}") does not match the supplied title ("${rawTitle}").`;
+              }
+            } else if (!titleCheck.match) {
+              out.verdict = "TITLE_MISMATCH";
+              out.title_mismatch = true;
+              out.warning = `Valid DOI, but the official Crossref title ("${officialTitle}") does not match the supplied title ("${rawTitle}").`;
+            } else {
+              out.verdict = "OK";
+            }
+          } else {
+            out.verdict = retr.retracted ? "RETRACTED" : "OK";
+          }
         } catch (err: any) {
           if (err instanceof McpToolError && err.code === "UPSTREAM_RATE_LIMITED") {
-            throw err;
+            crRateLimitErr = err;
+            out.sources.crossref = {
+              found: false,
+              error: err.message,
+              rate_limited: true,
+              retry_after_seconds: err.retryAfterSeconds,
+            };
+          } else {
+            out.sources.crossref = { found: false };
+            out.verdict = "NOT_FOUND_BY_DOI";
           }
-          out.sources.crossref = { found: false };
-          out.verdict = "NOT_FOUND_BY_DOI";
         }
       }
 
-      if (rawTitle || out.verdict !== "OK") {
+      // Title-only lookup, or fallback search when DOI was not found in Crossref
+      if (!rawDoi || !crFound) {
         const q = rawTitle || rawDoi;
-        try {
-          const oa = await fetchJson(`https://api.openalex.org/works?search=${encodeURIComponent(q)}&per-page=3`);
-          const hits = (oa?.results || []).map((w: any) => ({
-            title: w.display_name,
-            doi: w.doi,
-            year: w.publication_year,
-            is_retracted: Boolean(w.is_retracted),
-            cited_by_count: w.cited_by_count,
-            authors: (w.authorships || []).slice(0, 5).map((a: any) => a.author?.display_name).filter(Boolean),
-          }));
-          out.sources.openalex = { found: hits.length > 0, top_matches: hits };
-          if (!rawDoi && hits.length > 0) {
-            out.verdict = hits[0].is_retracted ? "RETRACTED" : "MATCH_FOUND";
+        const crUrl = rawTitle
+          ? `https://api.crossref.org/works?query.title=${encodeURIComponent(q)}&rows=5&select=DOI,title,author,issued,container-title,URL,updated-by,update-to,relation&mailto=${encodeURIComponent(CROSSREF_MAILTO)}`
+          : `https://api.crossref.org/works?query=${encodeURIComponent(q)}&rows=5&select=DOI,title,author,issued,container-title,URL,updated-by,update-to,relation&mailto=${encodeURIComponent(CROSSREF_MAILTO)}`;
+        const oaUrl = `https://api.openalex.org/works?search=${encodeURIComponent(q)}&per-page=3&mailto=${encodeURIComponent(CROSSREF_MAILTO)}`;
+
+        let [crRes, oaRes] = await Promise.allSettled([
+          fetchJson(crUrl),
+          fetchJson(oaUrl),
+        ]);
+        if (
+          crRes.status === "rejected" &&
+          crRes.reason instanceof McpToolError &&
+          crRes.reason.code === "UPSTREAM_RATE_LIMITED" &&
+          oaRes.status === "rejected"
+        ) {
+          await new Promise((r) => setTimeout(r, 1100));
+          const retryRes = await Promise.allSettled([fetchJson(crUrl)]);
+          crRes = retryRes[0];
+        }
+
+        let crSearchRateLimit: McpToolError | null = null;
+        let oaRateLimit: McpToolError | null = null;
+        let crHits: any[] = [];
+        let oaHits: any[] = [];
+
+        if (crRes.status === "fulfilled") {
+          crHits = (crRes.value?.message?.items || []).slice(0, 5).map((w: any) => {
+            const title = w.title?.[0] || null;
+            const retr = detectCrossrefRetraction(w);
+            const tc = rawTitle && title ? compareTitles(rawTitle, title) : null;
+            return {
+              doi: w.DOI || null,
+              title,
+              authors: (w.author || []).slice(0, 5).map((a: any) => [a.given, a.family].filter(Boolean).join(" ")).filter(Boolean),
+              year: w.issued?.["date-parts"]?.[0]?.[0] || null,
+              venue: w["container-title"]?.[0] || null,
+              retracted: retr.retracted,
+              is_retraction_notice: retr.is_retraction_notice,
+              retraction_notices: retr.notices,
+              url: w.URL || (w.DOI ? `https://doi.org/${w.DOI}` : null),
+              title_similarity: tc ? tc.similarity : null,
+              title_match: tc ? tc.match : null,
+            };
+          });
+          if (rawTitle) {
+            crHits.sort((a, b) => {
+              const simDiff = (b.title_similarity ?? -1) - (a.title_similarity ?? -1);
+              if (Math.abs(simDiff) > 0.02) return simDiff;
+              return Number(Boolean(a.is_retraction_notice)) - Number(Boolean(b.is_retraction_notice));
+            });
           }
-        } catch (e: any) {
-          if (e instanceof McpToolError && e.code === "UPSTREAM_RATE_LIMITED" && !out.sources.crossref?.found) {
-            throw e;
+          out.sources.crossref = {
+            ...(rawDoi ? { doi_lookup_found: false } : {}),
+            found: crHits.length > 0,
+            top_matches: crHits.slice(0, 3),
+          };
+        } else {
+          const e = crRes.reason;
+          if (e instanceof McpToolError && e.code === "UPSTREAM_RATE_LIMITED") {
+            crSearchRateLimit = e;
           }
-          out.sources.openalex = { error: String(e?.message || e) };
+          if (!rawDoi) {
+            out.sources.crossref = {
+              found: false,
+              error: String(e?.message || e),
+              ...(e instanceof McpToolError && e.code === "UPSTREAM_RATE_LIMITED"
+                ? { rate_limited: true, retry_after_seconds: e.retryAfterSeconds }
+                : {}),
+            };
+          }
+        }
+
+        if (oaRes.status === "fulfilled") {
+          oaHits = (oaRes.value?.results || []).slice(0, 3).map((w: any) => {
+            const title = w.display_name || null;
+            const tc = rawTitle && title ? compareTitles(rawTitle, title) : null;
+            return {
+              title,
+              doi: w.doi ? String(w.doi).replace(/^https?:\/\/(dx\.)?doi\.org\//i, "") : null,
+              year: w.publication_year || null,
+              is_retracted: Boolean(w.is_retracted),
+              cited_by_count: w.cited_by_count ?? 0,
+              authors: (w.authorships || []).slice(0, 5).map((a: any) => a.author?.display_name).filter(Boolean),
+              title_similarity: tc ? tc.similarity : null,
+              title_match: tc ? tc.match : null,
+            };
+          });
+          if (rawTitle) {
+            oaHits.sort((a, b) => (b.title_similarity ?? -1) - (a.title_similarity ?? -1));
+          }
+          out.sources.openalex = { found: oaHits.length > 0, top_matches: oaHits };
+        } else {
+          const e = oaRes.reason;
+          if (e instanceof McpToolError && e.code === "UPSTREAM_RATE_LIMITED") {
+            oaRateLimit = e;
+          }
+          out.sources.openalex = {
+            found: false,
+            error: String(e?.message || e),
+            ...(e instanceof McpToolError && e.code === "UPSTREAM_RATE_LIMITED"
+              ? { rate_limited: true, retry_after_seconds: e.retryAfterSeconds }
+              : {}),
+          };
+        }
+
+        // Only throw UPSTREAM_RATE_LIMITED if NO source succeeded
+        if (crHits.length === 0 && oaHits.length === 0 && (crRateLimitErr || crSearchRateLimit) && oaRateLimit) {
+          throw oaRateLimit;
+        }
+        if (crHits.length === 0 && oaHits.length === 0 && !out.sources.crossref?.found && !out.sources.openalex?.found) {
+          if (crRateLimitErr && !oaRes) throw crRateLimitErr;
+          if (crSearchRateLimit && oaRes.status === "rejected") throw crSearchRateLimit;
+          if (oaRateLimit && crRes.status === "rejected") throw oaRateLimit;
+        }
+
+        // Determine verdict for title-only lookups
+        if (!rawDoi) {
+          const bestCr = crHits[0] || null;
+          const bestOa = oaHits[0] || null;
+          const bestCrSim = bestCr?.title_similarity ?? -1;
+          const bestOaSim = bestOa?.title_similarity ?? -1;
+          const best = bestCrSim >= bestOaSim && bestCr ? { source: "crossref", hit: bestCr } : bestOa ? { source: "openalex", hit: bestOa } : null;
+
+          if (best && best.hit.title) {
+            const tc = compareTitles(rawTitle, best.hit.title);
+            out.title_check = tc;
+            const normBestDoi = best.hit.doi ? String(best.hit.doi).toLowerCase() : null;
+            const oaMatchingDoi = normBestDoi ? oaHits.find((h) => h.doi && h.doi.toLowerCase() === normBestDoi) : null;
+            const crMatchingDoi = normBestDoi ? crHits.find((h) => h.doi && h.doi.toLowerCase() === normBestDoi) : null;
+            const retracted = Boolean(
+              best.hit.retracted ||
+              best.hit.is_retracted ||
+              oaMatchingDoi?.is_retracted ||
+              crMatchingDoi?.retracted,
+            );
+            out.best_match = {
+              source: best.source,
+              doi: best.hit.doi || null,
+              title: best.hit.title,
+              year: best.hit.year || null,
+              authors: best.hit.authors || [],
+              retracted,
+              ...(best.hit.retraction_notices?.length ? { retraction_notices: best.hit.retraction_notices } : {}),
+              title_similarity: tc.similarity,
+            };
+            if (tc.match) {
+              out.verdict = retracted ? "RETRACTED" : "MATCH_FOUND";
+            } else {
+              out.verdict = "NO_STRONG_MATCH";
+              out.warning = `No paper closely matched the supplied title ("${rawTitle}"). Closest candidate had similarity ${tc.similarity}.`;
+            }
+          } else {
+            out.verdict = "NOT_FOUND";
+          }
         }
       }
 
@@ -819,7 +972,7 @@ async function handleSearchAcademicPapers(args: any) {
         url: w.URL || (w.DOI ? `https://doi.org/${w.DOI}` : null),
         year: w.issued?.["date-parts"]?.[0]?.[0] || null,
         cited_by_count: w["is-referenced-by-count"] ?? 0,
-        is_retracted: Boolean((w["update-to"] || []).some((u: any) => /retract/i.test(String(u.type || ""))) || /retracted/i.test(w.title?.[0] || "")),
+        is_retracted: detectCrossrefRetraction(w).retracted,
         authors: (w.author || []).slice(0, 5).map((a: any) => [a.given, a.family].filter(Boolean).join(" ")).filter(Boolean),
         venue: w["container-title"]?.[0] || null,
       }));
