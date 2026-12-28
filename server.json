@@ -2,9 +2,9 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.pandadad0214/panda-public-mcp",
   "title": "Panda Federation Public Remote MCP",
-  "description": "Free, keyless remote MCP: check citations, search grants, rules, papers and recalls, audit email DNS",
+  "description": "Free, keyless remote MCP: citations, grants, rules, papers, recalls, USGS earthquakes & email DNS",
   "websiteUrl": "https://pandafederation.com/mcp/remote/",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "repository": {
     "url": "https://github.com/pandadad0214/panda-public-mcp",
     "source": "github"
