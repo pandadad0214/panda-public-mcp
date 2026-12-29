@@ -1,3 +1,4 @@
+import { concernNotices, finalizeCitation, retractionTitle } from "./verdict.ts";
 import { compareTitles, compareTitleRanks, detectCrossrefRetraction, parseRetryAfter, rankTitle, type TitleRank } from "./citation.ts";
 import { scanHiddenAiContent } from "./hidden.ts";
 import { assessRecallApplicability, engineProfileFromVpic } from "./vin.ts";
@@ -24,7 +25,7 @@ import {
 
 const SERVER_INFO = {
   name: "panda-public-mcp",
-  version: "0.2.2",
+  version: "0.2.3",
 };
 
 const SUPPORTED_PROTOCOL = "2025-03-26";
@@ -660,7 +661,7 @@ function buildCacheRequest(toolName: string, normalizedParams: Record<string, un
 /** A result where an upstream source was rate-limited or errored is partial; never serve or store it from cache. */
 export function isDegradedResult(data: any): boolean {
   if (!data || typeof data !== "object") return false;
-  if (data.error) return true;
+  if (data.error || data.incomplete) return true;
   const sources = data.sources && typeof data.sources === "object" ? Object.values(data.sources) : [];
   for (const src of sources as any[]) {
     if (src && typeof src === "object" && (src.rate_limited || src.error)) return true;
@@ -759,8 +760,32 @@ async function handleCheckCitation(args: any) {
             retracted: retr.retracted,
             is_retraction_notice: retr.is_retraction_notice,
             retraction_notices: retr.notices,
+            expression_of_concern: concernNotices(m),
             url: m.URL || `https://doi.org/${m.DOI || rawDoi}`,
           };
+
+          // Cross-check OpenAlex too: some retractions are recorded only there.
+          try {
+            const oa = await fetchJson(`https://api.openalex.org/works/doi:${encodeURIComponent(rawDoi)}?select=id,doi,title,display_name,is_retracted`);
+            if (oa && (oa.doi || oa.id)) {
+              out.sources.openalex = {
+                found: true,
+                doi: oa.doi ? String(oa.doi).replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, "") : rawDoi,
+                title: oa.display_name || oa.title || null,
+                is_retracted: Boolean(oa.is_retracted),
+              };
+            }
+          } catch (err: any) {
+            if (err instanceof McpToolError && err.upstreamStatus === 404) {
+              out.sources.openalex = { found: false };
+            } else {
+              out.sources.openalex = {
+                found: false,
+                error: String(err?.message || "OpenAlex retraction check unavailable"),
+                ...(err instanceof McpToolError && err.code === "UPSTREAM_RATE_LIMITED" ? { rate_limited: true } : {}),
+              };
+            }
+          }
 
           if (rawTitle && officialTitle) {
             const titleCheck = compareTitles(rawTitle, officialTitle);
@@ -871,6 +896,7 @@ async function handleCheckCitation(args: any) {
               retracted: retr.retracted,
               is_retraction_notice: retr.is_retraction_notice,
               retraction_notices: retr.notices,
+              expression_of_concern: concernNotices(w),
               url: w.URL || (w.DOI ? `https://doi.org/${w.DOI}` : null),
               title_similarity: tc ? tc.similarity : null,
               title_match: tc ? tc.match : null,
@@ -1016,8 +1042,30 @@ async function handleCheckCitation(args: any) {
           }
         }
       }
+      // DataCite DOIs (such as arXiv) may exist only in OpenAlex. Use only an exact DOI match.
+      if (rawDoi && !crFound) {
+        const exact = (out.sources?.openalex?.top_matches || []).find(
+          (h: any) => h.doi && String(h.doi).toLowerCase() === rawDoi.toLowerCase(),
+        );
+        if (exact) {
+          out.best_match = exact;
+          if (rawTitle && exact.title) {
+            out.title_check = compareTitles(rawTitle, exact.title);
+            out.verdict = out.title_check.match ? "OK" : "TITLE_MISMATCH";
+            if (!out.title_check.match) out.title_mismatch = true;
+          } else {
+            out.verdict = "OK";
+          }
+          delete out.warning;
+        }
+      }
+      const degraded = [out.sources?.crossref, out.sources?.openalex].some((x: any) => x && (x.error || x.rate_limited));
+      if (!crFound && !rawDoi && (out.verdict === "NOT_FOUND") && degraded) {
+        out.verdict = "CHECK";
+        out.warning = "One source could not be checked, so this result does not prove the paper does not exist.";
+      }
       out.free_browser_tool = "https://pandafederation.com/tools/citation-checker/";
-      return out;
+      return finalizeCitation(out);
     },
     // DOI lookups (metadata + retraction status) are cached for 6 hours; title searches for 30 minutes.
     rawDoi ? 6 * 3600 : 1800,
@@ -1134,7 +1182,8 @@ async function handleSearchAcademicPapers(args: any) {
             url: w.doi || w.id || null,
             year: w.publication_year || null,
             cited_by_count: w.cited_by_count ?? 0,
-            is_retracted: Boolean(w.is_retracted),
+            verdict: w.is_retracted || retractionTitle(w.display_name) ? "RETRACTED" : "NO_RETRACTION_FOUND",
+            is_retracted: Boolean(w.is_retracted) || retractionTitle(w.display_name),
             authors: (w.authorships || []).slice(0, 5).map((a: any) => a.author?.display_name).filter(Boolean),
             venue: w.primary_location?.source?.display_name || null,
           }));
@@ -1157,6 +1206,7 @@ async function handleSearchAcademicPapers(args: any) {
         url: w.URL || (w.DOI ? `https://doi.org/${w.DOI}` : null),
         year: w.issued?.["date-parts"]?.[0]?.[0] || null,
         cited_by_count: w["is-referenced-by-count"] ?? 0,
+        verdict: detectCrossrefRetraction(w).retracted ? "RETRACTED" : concernNotices(w).length ? "EXPRESSION_OF_CONCERN" : "NO_RETRACTION_FOUND",
         is_retracted: detectCrossrefRetraction(w).retracted,
         authors: (w.author || []).slice(0, 5).map((a: any) => [a.given, a.family].filter(Boolean).join(" ")).filter(Boolean),
         venue: w["container-title"]?.[0] || null,
@@ -1178,6 +1228,9 @@ async function dohQuery(name: string, type: string): Promise<string[]> {
     `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}`,
     { headers: { Accept: "application/dns-json" } },
   );
+  if (d && d.Status !== undefined && d.Status !== 0 && d.Status !== 3) {
+    throw new Error("DNS lookup failed with status " + String(d.Status));
+  }
   return (d?.Answer || []).map((a: any) => String(a.data || "").replace(/^"|"$/g, "").replace(/"\s*"/g, ""));
 }
 
@@ -1191,12 +1244,21 @@ async function handleAuditEmailSecurity(args: any) {
     "audit_email_security",
     { domain },
     async () => {
+      const failedLookups: string[] = [];
+      const query = async (label: string, name: string, type: string): Promise<string[]> => {
+        try {
+          return await dohQuery(name, type);
+        } catch {
+          failedLookups.push(label);
+          return [];
+        }
+      };
       const [txt, dmarc, mx, ...dkimChecks] = await Promise.all([
-        dohQuery(domain, "TXT").catch(() => []),
-        dohQuery(`_dmarc.${domain}`, "TXT").catch(() => []),
-        dohQuery(domain, "MX").catch(() => []),
+        query("SPF", domain, "TXT"),
+        query("DMARC", `_dmarc.${domain}`, "TXT"),
+        query("MX", domain, "MX"),
         ...["google", "selector1", "selector2", "default", "k1", "s1"].map(async sel => {
-          const recs = await dohQuery(`${sel}._domainkey.${domain}`, "TXT").catch(() => []);
+          const recs = await query("DKIM " + sel, `${sel}._domainkey.${domain}`, "TXT");
           return { selector: sel, found: recs.some(r => r.includes("v=DKIM1") || r.includes("p=")) };
         }),
       ]);
@@ -1225,11 +1287,38 @@ async function handleAuditEmailSecurity(args: any) {
       if (foundDkim.length > 0) score += 10;
       else fixes.push("No common DKIM selectors found (google/selector1/selector2/default/k1/s1); verify your provider's DKIM selector.");
 
-      const grade = score >= 90 ? "A" : score >= 75 ? "B" : score >= 60 ? "C" : score >= 40 ? "D" : "F";
+      const spfRecords = txt.filter(r => /^v=spf1(?:\s|$)/i.test(r));
+      const dmarcRecords = dmarc.filter(r => /^v=dmarc1(?:\s*;|\s*$)/i.test(r));
+      const pct = dmarcRec?.match(/(?:^|;)\s*pct\s*=\s*(\d+)/i);
+      const serious: string[] = [];
+      if (!spf && !failedLookups.includes("SPF")) serious.push("SPF record missing");
+      if (spf && /(?:^|\s)\+?all(?:\s|$)/i.test(spf)) serious.push("SPF allows any sender");
+      if (spfRecords.length > 1) serious.push("Multiple SPF records");
+      if (dmarcRecords.length > 1) serious.push("Multiple DMARC records");
+      if (!dmarcRec && !failedLookups.includes("DMARC")) serious.push("DMARC record missing");
+      if (dmarcRec && dmarcPolicy !== "quarantine" && dmarcPolicy !== "reject") serious.push("DMARC is not enforcing quarantine or reject");
+      if (pct && Number(pct[1]) === 0) serious.push("DMARC applies to 0% of messages");
+      if (dmarcRecords.length > 1) fixes.push("Keep only one DMARC TXT record; receivers ignore DMARC when several are published.");
+      if (spfRecords.length > 1) fixes.push("Keep only one SPF TXT record; multiple SPF records cause a permanent error.");
+      if (pct && Number(pct[1]) < 100) fixes.push("Raise the DMARC pct tag to 100 so the policy applies to all messages.");
+      const coreFailed = failedLookups.some(x => x === "SPF" || x === "DMARC");
+      const rawScore = score;
+      let finalScore = score;
+      if (serious.length) finalScore = Math.min(finalScore, 74);
+      else if (coreFailed) finalScore = Math.min(finalScore, 89);
+      else if (pct && Number(pct[1]) < 100) finalScore = Math.min(finalScore, 89);
+      const grade = finalScore >= 90 ? "A" : finalScore >= 75 ? "B" : finalScore >= 60 ? "C" : finalScore >= 40 ? "D" : "F";
+      const verdict = serious.length ? "SPOOFABLE" : coreFailed ? "INCOMPLETE" : failedLookups.length ? "PARTIAL" : fixes.length ? "NEEDS_IMPROVEMENT" : "GOOD";
+      if (failedLookups.length) fixes.push("DNS lookup failed for: " + failedLookups.join(", ") + ". Retry before relying on this audit.");
       return {
         domain,
+        verdict,
         grade,
-        score,
+        score: finalScore,
+        raw_score: rawScore,
+        serious_issues: serious,
+        failed_lookups: failedLookups,
+        incomplete: failedLookups.length > 0,
         mx,
         spf,
         dmarc: dmarcRec,
@@ -1254,8 +1343,10 @@ function handleScanHiddenAi(args: any) {
   return {
     scanned_chars: content.length,
     finding_count: scan.findings.length,
+    verdict: scan.risk === "HIGH" ? "DO_NOT_TRUST" : scan.risk === "MEDIUM" ? "REVIEW" : "LOW_RISK",
     risk: scan.risk,
     findings: scan.findings,
+    findings_truncated: scan.findings.length >= 30,
     risk_rules: "HIGH requires an instruction-override or exfiltration request (imperative/override context), including when hidden. Plain mentions such as educational text about system prompts are LOW; a keyword hidden without such context is MEDIUM.",
     free_browser_tool: "https://pandafederation.com/tools/hidden-ai-scanner/",
     cached: false,
@@ -1314,6 +1405,7 @@ async function handleDecodeVinRecalls(args: any) {
       const model = r.Model || "";
       const year = r.ModelYear || "";
       let recalls: any[] = [];
+      let recallError: string | null = null;
       if (make && model && year) {
         try {
           const rec = await fetchJson(`https://api.nhtsa.gov/recalls/recallsByVehicle?make=${encodeURIComponent(make)}&model=${encodeURIComponent(model)}&modelYear=${encodeURIComponent(year)}`);
@@ -1322,6 +1414,8 @@ async function handleDecodeVinRecalls(args: any) {
             component: x.Component,
             summary: x.Summary ? String(x.Summary).slice(0, 260) : null,
             remedy: x.Remedy ? String(x.Remedy).slice(0, 220) : null,
+            park_it: Boolean(x.parkIt),
+            park_outside: Boolean(x.parkOutSide || x.parkOutside),
             _full: { Component: x.Component, Summary: x.Summary, Notes: x.Notes, Consequence: x.Consequence, Remedy: x.Remedy },
           }));
         } catch (err: any) {
@@ -1329,10 +1423,22 @@ async function handleDecodeVinRecalls(args: any) {
             throw err;
           }
           recalls = [];
+          recallError = String(err?.message || "NHTSA recall lookup failed");
         }
       }
+      const split = splitRecallsByEngine(recalls, engineProfileFromVpic(r));
+      const unknown = recallError !== null || !(make && model && year);
+      const invalid = !(make && model && year);
+      const verdict = invalid ? "INVALID_VIN"
+        : recallError !== null ? "COULD_NOT_CHECK"
+        : split.recalls.some((x: any) => x.park_it || x.park_outside) ? "URGENT_RECALL"
+        : split.recall_count > 0 ? "RECALLS_FOUND"
+        : "NO_RECALLS_FOUND";
       return {
         vin,
+        verdict,
+        ...(recallError !== null ? { recall_error: recallError } : {}),
+        incomplete: recallError !== null,
         vehicle: {
           year,
           make,
@@ -1344,7 +1450,8 @@ async function handleDecodeVinRecalls(args: any) {
           fuel_type: r.FuelTypePrimary || null,
           plant_country: r.PlantCountry || null,
         },
-        ...splitRecallsByEngine(recalls, engineProfileFromVpic(r)),
+        ...split,
+        ...(unknown ? { recall_count: null, likely_not_applicable_count: null } : {}),
         free_browser_tool: "https://pandafederation.com/tools/vin-recall-lookup/",
       };
     },

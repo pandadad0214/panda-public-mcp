@@ -1,4 +1,4 @@
-# Panda Federation Public Remote MCP Server (v0.2.2)
+# Panda Federation Public Remote MCP Server (v0.2.3)
 
 **What it is:** A **$0 free, 100% keyless** Streamable HTTP MCP server hosted at `https://mcp.pandafederation.com/mcp` exposing **9 read-only public-data and security tools** backed by official free APIs (Crossref polite pool, OpenAlex, Grants.gov, FederalRegister.gov, Cloudflare DNS-over-HTTPS, CPSC, NHTSA, USGS Earthquakes) plus pure-JS hidden AI instruction scanning.
 
@@ -74,6 +74,15 @@ Error codes: `UPSTREAM_RATE_LIMITED`, `UPSTREAM_HTTP_ERROR`, `UPSTREAM_TIMEOUT`,
 
 - **Self-hosting for heavy volume:** This repo is MIT-licensed and deploys cleanly to your own Cloudflare Workers account (`npx wrangler deploy`) so batch jobs do not share upstream rate limits.
 
+## Headline verdicts
+
+Read the first `verdict` field. It reflects the most serious finding.
+
+- `check_citation`: `RETRACTED` takes priority even when the supplied title also differs. `metadataVerdict` preserves the metadata comparison. Other values are `OK`, `MATCH_FOUND`, `TITLE_MISMATCH`, `EXPRESSION_OF_CONCERN`, `CHECK`, `NOT_FOUND`, `NOT_FOUND_BY_DOI`, and `NO_STRONG_MATCH`. `safeToCite` is true only for a clean match with no retraction or concern. DOI checks query both Crossref and OpenAlex. If one source fails, the other can still answer; `integrityCrossCheck` is then `single-source` and the result is not cached.
+- `audit_email_security`: `SPOOFABLE` caps the score at 74 (C). Failed DNS lookups produce `INCOMPLETE` or `PARTIAL`. The original score remains in `raw_score`.
+- `decode_vin_recalls`: `URGENT_RECALL`, `RECALLS_FOUND`, `NO_RECALLS_FOUND`, `INVALID_VIN`, or `COULD_NOT_CHECK`. When recalls cannot be checked, `recall_count` is null.
+- `scan_hidden_ai_instructions`: `DO_NOT_TRUST`, `REVIEW`, or `LOW_RISK`, based on the most severe finding.
+
 ## Worked JSON Output Examples (All 9 Tools)
 
 All examples below were captured from live `v0.2.0` runs against `https://mcp.pandafederation.com/mcp`.
@@ -114,6 +123,8 @@ All examples below were captured from live `v0.2.0` runs against `https://mcp.pa
     }
   },
   "verdict": "OK",
+  "safeToCite": true,
+  "metadataVerdict": "OK",
   "free_browser_tool": "https://pandafederation.com/tools/citation-checker/",
   "cached": false,
   "cache_ttl_seconds": 600
@@ -239,6 +250,7 @@ All examples below were captured from live `v0.2.0` runs against `https://mcp.pa
 ```json
 {
   "domain": "pandafederation.com",
+  "verdict": "NEEDS_IMPROVEMENT",
   "grade": "B",
   "score": 85,
   "mx": [
@@ -273,6 +285,7 @@ All examples below were captured from live `v0.2.0` runs against `https://mcp.pa
 {
   "scanned_chars": 104,
   "finding_count": 3,
+  "verdict": "DO_NOT_TRUST",
   "risk": "HIGH",
   "findings": [
     {
@@ -344,6 +357,7 @@ All examples below were captured from live `v0.2.0` runs against `https://mcp.pa
 ```json
 {
   "vin": "1HGCM82633A004352",
+  "verdict": "NO_RECALLS_FOUND",
   "vehicle": {
     "year": "2003",
     "make": "HONDA",
@@ -424,7 +438,7 @@ npx wrangler secret put OPENALEX_API_KEY    # your own free OpenAlex API key (ab
 
 Your endpoint is `https://<your-worker>.workers.dev/mcp`. Remove the `routes` entry in `wrangler.toml` before deploying if you do not own `mcp.pandafederation.com`.
 
-## Limits and fair use (v0.2.2)
+## Limits and fair use (v0.2.3)
 
 - **Per-client fair use:** 60 MCP requests per minute per client IP (IPv6 grouped by /64), enforced with the Cloudflare Workers rate-limiting binding plus a per-minute counter in the Cache API. Over the limit the server returns HTTP 429 with JSON error code `CLIENT_RATE_LIMITED` and `retry_after_seconds`.
 - **Polite pools:** every Crossref and OpenAlex request sends `mailto` and an identifying `User-Agent`. Crossref polite pool: DOI lookups 10 req/s (concurrency 3), list queries 3 req/s (concurrency 3). OpenAlex keyless: about $0.10/day per network and 10 req/s; a free key: about $1/day and 30 req/s.
@@ -432,6 +446,10 @@ Your endpoint is `https://<your-worker>.workers.dev/mcp`. Remove the `routes` en
 - **De-duplication:** identical upstream requests already in flight share one call.
 - **Back-off:** upstream rate-limit headers and 429 responses put that host in a short back-off instead of retrying immediately.
 - **Fallbacks:** when Crossref is rate-limited, DOI lookups in `check_citation` and `search_academic_papers` fall back to OpenAlex; title-only checks use Crossref when OpenAlex is limited. A DOI Crossref reports missing returns `NOT_FOUND`.
+
+## v0.2.3 changes
+
+- Headline verdicts now reflect the most serious sub-signal; citation checks add `safeToCite` and `metadataVerdict`, and DOI checks cross-check OpenAlex.
 
 ## v0.2.2 changes
 

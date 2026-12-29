@@ -72,6 +72,7 @@ test("check_citation DOI + close-but-wrong title returns TITLE_MISMATCH live-sha
     if (url.includes("api.crossref.org/works/10.1038%2Fnature12373")) {
       return json({ message: { DOI: "10.1038/nature12373", title: ["Nanometre-scale thermometry in a living cell"], author: [] } });
     }
+    if (url.includes("api.openalex.org/works/doi:")) return json({}, 404);
     throw new Error("unexpected " + url);
   }) as any;
   try {
@@ -228,7 +229,7 @@ test("Crossref and OpenAlex requests carry mailto and identifying User-Agent", a
     assert.ok(seen.length >= 2);
     for (const s of seen) {
       assert.match(s.url, /mailto=support%40pandafederation\.com/);
-      assert.match(String(s.ua), /PandaFederationPublicMCP\/0\.2\.2.*mailto:support@pandafederation\.com/);
+      assert.match(String(s.ua), /PandaFederationPublicMCP\/0\.2\.3.*mailto:support@pandafederation\.com/);
     }
   } finally {
     globalThis.fetch = orig;
@@ -271,6 +272,7 @@ test("upstream DOI responses are cached and identical in-flight requests are col
       await new Promise((r) => setTimeout(r, 30));
       return json({ message: { DOI: "10.5555/abc", title: ["Cached Paper"], author: [] } });
     }
+    if (url.includes("api.openalex.org/works/doi:")) return json({ doi: "https://doi.org/10.5555/abc", display_name: "Cached Paper", is_retracted: false });
     throw new Error("unexpected " + url);
   }) as any;
   try {
@@ -351,12 +353,12 @@ test("per-client fair-use limit returns 429 JSON with retry_after_seconds", asyn
   assert.ok(limited!.headers.get("retry-after"));
 });
 
-test("health and metadata report version 0.2.2 and limits", async () => {
+test("health and metadata report version 0.2.3 and limits", async () => {
   const { default: worker } = await import("../src/index.ts");
   const h: any = await (await (worker as any).fetch(new Request("https://mcp.pandafederation.com/health"), {})).json();
-  assert.equal(h.server.version, "0.2.2");
+  assert.equal(h.server.version, "0.2.3");
   const m: any = await (await (worker as any).fetch(new Request("https://mcp.pandafederation.com/metadata.json"), {})).json();
-  assert.equal(m.version, "0.2.2");
+  assert.equal(m.version, "0.2.3");
   assert.equal(m.quota_and_errors.client_fair_use.limit, 60);
   assert.ok(m.quota_and_errors.upstream_response_cache_ttl_seconds);
 });
