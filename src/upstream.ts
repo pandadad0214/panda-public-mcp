@@ -32,6 +32,11 @@ export function politeUrl(url: string, cfg: UpstreamConfig): string {
     if (u.hostname === "api.crossref.org" || u.hostname === "api.openalex.org") {
       u.searchParams.set("mailto", cfg.mailto);
     }
+    if (u.hostname === "api.openalex.org") {
+      // Never trust a caller-supplied api_key; only the configured secret is sent.
+      u.searchParams.delete("api_key");
+      if (cfg.openalexKey) u.searchParams.set("api_key", cfg.openalexKey);
+    }
     return u.toString();
   } catch {
     return url;
@@ -99,6 +104,20 @@ interface HostLimitState {
 
 const hostState = new Map<string, HostLimitState>();
 
+/**
+ * Back-off state is kept per host AND per credential mode. A 429 earned by keyless
+ * OpenAlex requests (shared network budget) must not block requests that carry an API key,
+ * so adding OPENALEX_API_KEY takes effect immediately on warm isolates.
+ */
+export function hostLimitKey(host: string, keyed = false): string {
+  return host === "api.openalex.org" ? host + (keyed ? "|keyed" : "|anon") : host;
+}
+
+/** Remove api_key values from any text (URLs echoed in errors, messages). */
+export function redactApiKey(text: string): string {
+  return String(text).replace(/([?&]api_key=)[^&#\s"']*/gi, "$1REDACTED");
+}
+
 function num(v: string | null): number | null {
   if (v === null || v === undefined || v === "") return null;
   const n = Number(v);
@@ -106,7 +125,8 @@ function num(v: string | null): number | null {
 }
 
 /** Record rate-limit headers from a response so we can back off before the next 429. */
-export function noteRateLimitHeaders(host: string, status: number, headers: Headers, retryAfterSeconds: number | null): void {
+export function noteRateLimitHeaders(host: string, status: number, headers: Headers, retryAfterSeconds: number | null, keyed = false): void {
+  host = hostLimitKey(host, keyed);
   const now = Date.now();
   const st = hostState.get(host) || { blockedUntil: 0, lastLimit: null, lastRemaining: null, lastSeen: now };
   st.lastSeen = now;
@@ -126,13 +146,16 @@ export function noteRateLimitHeaders(host: string, status: number, headers: Head
   } else if (remaining !== null && remaining <= 0) {
     const wait = oaReset ?? 60;
     st.blockedUntil = Math.max(st.blockedUntil, now + Math.min(Math.max(wait, 1), 3600) * 1000);
+  } else if (status >= 200 && status < 300) {
+    // A successful response proves this credential mode is not blocked.
+    st.blockedUntil = 0;
   }
   hostState.set(host, st);
 }
 
 /** Seconds to wait if this host is currently backed off, else 0. */
-export function hostBackoffSeconds(host: string): number {
-  const st = hostState.get(host);
+export function hostBackoffSeconds(host: string, keyed = false): number {
+  const st = hostState.get(hostLimitKey(host, keyed));
   if (!st) return 0;
   const left = st.blockedUntil - Date.now();
   return left > 0 ? Math.ceil(left / 1000) : 0;
@@ -141,7 +164,8 @@ export function hostBackoffSeconds(host: string): number {
 export function hostLimitSnapshot(): Record<string, { backed_off_seconds: number; last_limit: string | null; last_remaining: string | null }> {
   const out: Record<string, { backed_off_seconds: number; last_limit: string | null; last_remaining: string | null }> = {};
   for (const [h, st] of hostState) {
-    out[h] = { backed_off_seconds: hostBackoffSeconds(h), last_limit: st.lastLimit, last_remaining: st.lastRemaining };
+    const left = st.blockedUntil - Date.now();
+    out[h] = { backed_off_seconds: left > 0 ? Math.ceil(left / 1000) : 0, last_limit: st.lastLimit, last_remaining: st.lastRemaining };
   }
   return out;
 }

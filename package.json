@@ -8,6 +8,6 @@
   "scripts": {
     "deploy": "wrangler deploy",
     "dev": "wrangler dev",
-    "test": "node --experimental-strip-types --test test/citation.test.ts test/v022.test.ts"
+    "test": "node --experimental-strip-types --test test/citation.test.ts test/v022.test.ts test/openalex-key.test.ts"
   }
 }

@@ -8,6 +8,7 @@ import {
   dedupe,
   hostBackoffSeconds,
   noteRateLimitHeaders,
+  redactApiKey,
   politeUrl,
   upstreamCacheTtl,
   upstreamHeaders,
@@ -504,7 +505,7 @@ export function setUpstreamEnv(env: UpstreamEnv | undefined): void {
   UPSTREAM_CFG = buildUpstreamConfig(env, SERVER_INFO.version);
 }
 
-function upstreamCacheKey(url: string): Request {
+export function upstreamCacheKey(url: string): Request {
   // Key excludes the mailto/api key so caches are shared across configs; key itself is never stored.
   const u = new URL(url);
   u.searchParams.delete("mailto");
@@ -514,7 +515,9 @@ function upstreamCacheKey(url: string): Request {
 
 async function fetchJsonUncached(url: string, init?: RequestInit, timeoutMs = UPSTREAM_TIMEOUT_MS): Promise<any> {
   const host = new URL(url).hostname;
-  const backoff = hostBackoffSeconds(host);
+  // OpenAlex back-off is tracked separately for keyed vs keyless requests.
+  const keyed = host === "api.openalex.org" && Boolean(UPSTREAM_CFG.openalexKey);
+  const backoff = hostBackoffSeconds(host, keyed);
   if (backoff > 0) {
     throw new McpToolError({
       code: "UPSTREAM_RATE_LIMITED",
@@ -538,7 +541,7 @@ async function fetchJsonUncached(url: string, init?: RequestInit, timeoutMs = UP
       },
     });
     const ra = parseRetryAfter(resp.headers.get("retry-after"));
-    noteRateLimitHeaders(host, resp.status, resp.headers, ra.seconds);
+    noteRateLimitHeaders(host, resp.status, resp.headers, ra.seconds, keyed);
     if (!resp.ok) {
       if (resp.status === 429) {
         throw new McpToolError({
@@ -577,7 +580,7 @@ async function fetchJsonUncached(url: string, init?: RequestInit, timeoutMs = UP
     }
     throw new McpToolError({
       code: "UPSTREAM_HTTP_ERROR",
-      message: `Upstream fetch failed for ${host}: ${err?.message || String(err)}`,
+      message: redactApiKey(`Upstream fetch failed for ${host}: ${err?.message || String(err)}`),
       upstreamHost: host,
       upstreamStatus: null,
       retryAfter: null,
@@ -605,7 +608,8 @@ async function fetchJson(rawUrl: string, init?: RequestInit, timeoutMs = UPSTREA
     }
   }
   const data = await dedupe(method + " " + url + (init?.body ? " " + String(init.body) : ""), () => fetchJsonUncached(url, init, timeoutMs));
-  if (cache && key) {
+  // Errors throw above, so only successful upstream JSON reaches this point. Never cache errors.
+  if (cache && key && data !== undefined && data !== null) {
     try {
       await cache.put(key, new Response(JSON.stringify(data), {
         status: 200,
@@ -653,6 +657,18 @@ function buildCacheRequest(toolName: string, normalizedParams: Record<string, un
   });
 }
 
+/** A result where an upstream source was rate-limited or errored is partial; never serve or store it from cache. */
+export function isDegradedResult(data: any): boolean {
+  if (!data || typeof data !== "object") return false;
+  if (data.error) return true;
+  const sources = data.sources && typeof data.sources === "object" ? Object.values(data.sources) : [];
+  for (const src of sources as any[]) {
+    if (src && typeof src === "object" && (src.rate_limited || src.error)) return true;
+  }
+  if (typeof data.fallback_reason === "string" && data.fallback_reason) return true;
+  return false;
+}
+
 async function withEdgeCache<T extends Record<string, unknown>>(
   toolName: string,
   normalizedParams: Record<string, unknown>,
@@ -673,7 +689,7 @@ async function withEdgeCache<T extends Record<string, unknown>>(
       const hit = await cache.match(cacheReq);
       if (hit) {
         const stored = await hit.json() as { payload: T; cached_at: string };
-        if (stored && stored.payload) {
+        if (stored && stored.payload && !isDegradedResult(stored.payload)) {
           return {
             ...stored.payload,
             cached: true,
@@ -690,7 +706,7 @@ async function withEdgeCache<T extends Record<string, unknown>>(
   const data = await compute();
   const cachedAt = new Date().toISOString();
 
-  if (cache && cacheReq) {
+  if (cache && cacheReq && !isDegradedResult(data)) {
     try {
       const resp = new Response(JSON.stringify({ payload: data, cached_at: cachedAt }), {
         status: 200,
@@ -929,14 +945,14 @@ async function handleCheckCitation(args: any) {
         // A DOI that Crossref says does not exist (404) is a definitive NOT_FOUND; never turn it into a rate-limit error.
         const doiDefinitelyMissing = Boolean(rawDoi && !crFound && crDoiNotFound);
 
-        // Only throw UPSTREAM_RATE_LIMITED if NO source succeeded
-        if (!doiDefinitelyMissing && crHits.length === 0 && oaHits.length === 0 && (crRateLimitErr || crSearchRateLimit) && oaRateLimit) {
-          throw oaRateLimit;
-        }
-        if (!doiDefinitelyMissing && crHits.length === 0 && oaHits.length === 0 && !out.sources.crossref?.found && !out.sources.openalex?.found) {
-          if (crRateLimitErr && !oaRes) throw crRateLimitErr;
-          if (crSearchRateLimit && oaRes.status === "rejected") throw crSearchRateLimit;
-          if (oaRateLimit && crRes.status === "rejected") throw oaRateLimit;
+        // Crossref fallback: if the Crossref title search answered (even with zero hits), an OpenAlex
+        // 429 or back-off short-circuit must never turn the lookup into an error.
+        // Only return UPSTREAM_RATE_LIMITED when BOTH sources failed and at least one was rate-limited.
+        const crossrefAnswered = crRes.status === "fulfilled" || Boolean(rawDoi && crFound);
+        const openalexAnswered = oaRes.status === "fulfilled";
+        if (!doiDefinitelyMissing && !crossrefAnswered && !openalexAnswered) {
+          const rl = oaRateLimit || crSearchRateLimit || crRateLimitErr;
+          if (rl) throw rl;
         }
 
         // DOI that Crossref reports as non-existent: clear NOT_FOUND, regardless of OpenAlex status.
