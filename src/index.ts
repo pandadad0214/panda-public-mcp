@@ -1,4 +1,21 @@
-import { compareTitles, detectCrossrefRetraction, parseRetryAfter } from "./citation.ts";
+import { compareTitles, compareTitleRanks, detectCrossrefRetraction, parseRetryAfter, rankTitle, type TitleRank } from "./citation.ts";
+import { scanHiddenAiContent } from "./hidden.ts";
+import { assessRecallApplicability, engineProfileFromVpic } from "./vin.ts";
+import {
+  clientBucketKey,
+  buildUpstreamConfig,
+  checkClientLimit,
+  dedupe,
+  hostBackoffSeconds,
+  noteRateLimitHeaders,
+  politeUrl,
+  upstreamCacheTtl,
+  upstreamHeaders,
+  UPSTREAM_CACHE_POLICY,
+  CLIENT_LIMIT_PER_MINUTE,
+  type UpstreamConfig,
+  type UpstreamEnv,
+} from "./upstream.ts";
 
 // Panda Federation Public Remote MCP Server (Streamable HTTP, $0 free, 100% keyless)
 // Calls only official, free, unauthenticated public APIs + pure-JS analysis.
@@ -6,7 +23,7 @@ import { compareTitles, detectCrossrefRetraction, parseRetryAfter } from "./cita
 
 const SERVER_INFO = {
   name: "panda-public-mcp",
-  version: "0.2.1",
+  version: "0.2.2",
 };
 
 const SUPPORTED_PROTOCOL = "2025-03-26";
@@ -25,7 +42,8 @@ type ErrorCode =
   | "UPSTREAM_HTTP_ERROR"
   | "UPSTREAM_TIMEOUT"
   | "INVALID_INPUT"
-  | "UNKNOWN_TOOL";
+  | "UNKNOWN_TOOL"
+  | "CLIENT_RATE_LIMITED";
 
 class McpToolError extends Error {
   code: ErrorCode;
@@ -72,13 +90,13 @@ class McpToolError extends Error {
 }
 
 const TOOL_CACHE_TTLS: Record<string, number> = {
-  check_citation: 600,
-  search_academic_papers: 600,
-  search_federal_grants: 600,
-  search_federal_register: 600,
-  search_us_product_recalls: 600,
-  decode_vin_recalls: 600,
-  audit_email_security: 300,
+  check_citation: 1800,
+  search_academic_papers: 1800,
+  search_federal_grants: 1800,
+  search_federal_register: 1800,
+  search_us_product_recalls: 1800,
+  decode_vin_recalls: 6 * 3600,
+  audit_email_security: 900,
   search_usgs_earthquakes: 300,
   scan_hidden_ai_instructions: 0,
 };
@@ -254,7 +272,7 @@ const TOOL_EXAMPLES: Record<string, { example_input: Record<string, unknown>; ex
       "verdict": "OK",
       "free_browser_tool": "https://pandafederation.com/tools/citation-checker/",
       "cached": false,
-      "cache_ttl_seconds": 600
+      "cache_ttl_seconds": 21600
     }
   },
   "search_federal_grants": {
@@ -281,7 +299,7 @@ const TOOL_EXAMPLES: Record<string, { example_input: Record<string, unknown>; ex
       ],
       "free_browser_tool": "https://pandafederation.com/tools/us-federal-grants/",
       "cached": false,
-      "cache_ttl_seconds": 600
+      "cache_ttl_seconds": 1800
     }
   },
   "search_federal_register": {
@@ -309,7 +327,7 @@ const TOOL_EXAMPLES: Record<string, { example_input: Record<string, unknown>; ex
       ],
       "free_browser_tool": "https://pandafederation.com/tools/federal-register/",
       "cached": false,
-      "cache_ttl_seconds": 600
+      "cache_ttl_seconds": 1800
     }
   },
   "search_academic_papers": {
@@ -336,7 +354,7 @@ const TOOL_EXAMPLES: Record<string, { example_input: Record<string, unknown>; ex
       "source": "Crossref Official API (api.crossref.org)",
       "free_browser_tool": "https://pandafederation.com/tools/citation-checker/",
       "cached": false,
-      "cache_ttl_seconds": 600
+      "cache_ttl_seconds": 1800
     }
   },
   "audit_email_security": {
@@ -361,7 +379,7 @@ const TOOL_EXAMPLES: Record<string, { example_input: Record<string, unknown>; ex
       ],
       "free_browser_tool": "https://pandafederation.com/tools/email-security-checker/",
       "cached": false,
-      "cache_ttl_seconds": 300
+      "cache_ttl_seconds": 900
     }
   },
   "scan_hidden_ai_instructions": {
@@ -417,7 +435,7 @@ const TOOL_EXAMPLES: Record<string, { example_input: Record<string, unknown>; ex
       "source": "US Consumer Product Safety Commission (saferproducts.gov)",
       "free_browser_tool": "https://pandafederation.com/tools/us-product-recalls/",
       "cached": false,
-      "cache_ttl_seconds": 600
+      "cache_ttl_seconds": 1800
     }
   },
   "decode_vin_recalls": {
@@ -440,7 +458,7 @@ const TOOL_EXAMPLES: Record<string, { example_input: Record<string, unknown>; ex
       "recalls": [],
       "free_browser_tool": "https://pandafederation.com/tools/vin-recall-lookup/",
       "cached": false,
-      "cache_ttl_seconds": 600
+      "cache_ttl_seconds": 21600
     }
   },
   "search_usgs_earthquakes": {
@@ -480,8 +498,34 @@ const TOOL_EXAMPLES: Record<string, { example_input: Record<string, unknown>; ex
   }
 };
 
-async function fetchJson(url: string, init?: RequestInit, timeoutMs = UPSTREAM_TIMEOUT_MS): Promise<any> {
+let UPSTREAM_CFG: UpstreamConfig = buildUpstreamConfig(undefined, SERVER_INFO.version);
+
+export function setUpstreamEnv(env: UpstreamEnv | undefined): void {
+  UPSTREAM_CFG = buildUpstreamConfig(env, SERVER_INFO.version);
+}
+
+function upstreamCacheKey(url: string): Request {
+  // Key excludes the mailto/api key so caches are shared across configs; key itself is never stored.
+  const u = new URL(url);
+  u.searchParams.delete("mailto");
+  u.searchParams.delete("api_key");
+  return new Request("https://upstream-cache.mcp.pandafederation.com/v1?u=" + encodeURIComponent(u.toString()), { method: "GET" });
+}
+
+async function fetchJsonUncached(url: string, init?: RequestInit, timeoutMs = UPSTREAM_TIMEOUT_MS): Promise<any> {
   const host = new URL(url).hostname;
+  const backoff = hostBackoffSeconds(host);
+  if (backoff > 0) {
+    throw new McpToolError({
+      code: "UPSTREAM_RATE_LIMITED",
+      message: `Upstream ${host} recently returned a rate limit or exhausted budget; backing off for ${backoff}s before retrying`,
+      upstreamHost: host,
+      upstreamStatus: 429,
+      retryAfter: String(backoff),
+      retryAfterSeconds: backoff,
+      retryable: true,
+    });
+  }
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -489,13 +533,13 @@ async function fetchJson(url: string, init?: RequestInit, timeoutMs = UPSTREAM_T
       ...init,
       signal: ctrl.signal,
       headers: {
-        "User-Agent": `PandaFederationPublicMCP/${SERVER_INFO.version} (https://pandafederation.com/mcp/remote/; mailto:${CROSSREF_MAILTO})`,
-        Accept: "application/json",
+        ...upstreamHeaders(url, UPSTREAM_CFG),
         ...(init?.headers || {}),
       },
     });
+    const ra = parseRetryAfter(resp.headers.get("retry-after"));
+    noteRateLimitHeaders(host, resp.status, resp.headers, ra.seconds);
     if (!resp.ok) {
-      const ra = parseRetryAfter(resp.headers.get("retry-after"));
       if (resp.status === 429) {
         throw new McpToolError({
           code: "UPSTREAM_RATE_LIMITED",
@@ -545,6 +589,35 @@ async function fetchJson(url: string, init?: RequestInit, timeoutMs = UPSTREAM_T
   }
 }
 
+/** GET JSON with polite-pool params, upstream response caching, and in-flight de-duplication. */
+async function fetchJson(rawUrl: string, init?: RequestInit, timeoutMs = UPSTREAM_TIMEOUT_MS): Promise<any> {
+  const url = politeUrl(rawUrl, UPSTREAM_CFG);
+  const method = (init?.method || "GET").toUpperCase();
+  const ttl = method === "GET" && !init?.body ? upstreamCacheTtl(url) : 0;
+  const cache = ttl > 0 ? getEdgeCache() : null;
+  const key = cache ? upstreamCacheKey(url) : null;
+  if (cache && key) {
+    try {
+      const hit = await cache.match(key);
+      if (hit) return await hit.json();
+    } catch {
+      // ignore cache read errors
+    }
+  }
+  const data = await dedupe(method + " " + url + (init?.body ? " " + String(init.body) : ""), () => fetchJsonUncached(url, init, timeoutMs));
+  if (cache && key) {
+    try {
+      await cache.put(key, new Response(JSON.stringify(data), {
+        status: 200,
+        headers: { "Content-Type": "application/json", "Cache-Control": `public, max-age=${ttl}` },
+      }));
+    } catch {
+      // ignore cache write errors
+    }
+  }
+  return data;
+}
+
 function clamp(n: any, min: number, max: number, def: number): number {
   const v = Number(n);
   if (!Number.isFinite(v)) return def;
@@ -584,8 +657,9 @@ async function withEdgeCache<T extends Record<string, unknown>>(
   toolName: string,
   normalizedParams: Record<string, unknown>,
   compute: () => Promise<T>,
+  ttlOverride?: number,
 ): Promise<T & { cached: boolean; cache_ttl_seconds: number; cached_at?: string }> {
-  const ttl = TOOL_CACHE_TTLS[toolName] ?? 0;
+  const ttl = ttlOverride ?? TOOL_CACHE_TTLS[toolName] ?? 0;
   if (ttl <= 0) {
     const data = await compute();
     return { ...data, cached: false, cache_ttl_seconds: 0 };
@@ -648,6 +722,7 @@ async function handleCheckCitation(args: any) {
       const out: any = { query: { doi: rawDoi || null, title: rawTitle || null }, sources: {}, verdict: "CHECK" };
       let crFound = false;
       let crRateLimitErr: McpToolError | null = null;
+      let crDoiNotFound = false;
 
       if (rawDoi) {
         try {
@@ -699,9 +774,41 @@ async function handleCheckCitation(args: any) {
               rate_limited: true,
               retry_after_seconds: err.retryAfterSeconds,
             };
+            // Fallback: resolve the DOI through OpenAlex when Crossref is rate-limited.
+            try {
+              const oa = await fetchJson(`https://api.openalex.org/works/doi:${encodeURIComponent(rawDoi)}`);
+              if (oa && (oa.doi || oa.id)) {
+                const oaTitle = oa.display_name || oa.title || null;
+                const oaDoi = oa.doi ? String(oa.doi).replace(/^https?:\/\/(dx\.)?doi\.org\//i, "") : rawDoi;
+                crFound = true;
+                out.sources.openalex = {
+                  found: true,
+                  doi: oaDoi,
+                  title: oaTitle,
+                  year: oa.publication_year || null,
+                  is_retracted: Boolean(oa.is_retracted),
+                  fallback_for: "crossref_rate_limited",
+                };
+                if (rawTitle && oaTitle) {
+                  const tc = compareTitles(rawTitle, oaTitle);
+                  out.title_check = tc;
+                  out.verdict = oa.is_retracted ? "RETRACTED" : tc.match ? "OK" : "TITLE_MISMATCH";
+                  if (!tc.match) out.title_mismatch = true;
+                } else {
+                  out.verdict = oa.is_retracted ? "RETRACTED" : "OK";
+                }
+              }
+            } catch {
+              // OpenAlex fallback unavailable; keep Crossref rate-limit info.
+            }
           } else {
-            out.sources.crossref = { found: false };
-            out.verdict = "NOT_FOUND_BY_DOI";
+            const status = err instanceof McpToolError ? err.upstreamStatus : null;
+            out.sources.crossref = { found: false, ...(status ? { http_status: status } : {}) };
+            if (status === 404) {
+              crDoiNotFound = true;
+              out.sources.crossref.doi_not_found = true;
+            }
+            out.verdict = status === 404 ? "NOT_FOUND" : "NOT_FOUND_BY_DOI";
           }
         }
       }
@@ -710,9 +817,9 @@ async function handleCheckCitation(args: any) {
       if (!rawDoi || !crFound) {
         const q = rawTitle || rawDoi;
         const crUrl = rawTitle
-          ? `https://api.crossref.org/works?query.title=${encodeURIComponent(q)}&rows=5&select=DOI,title,author,issued,container-title,URL,updated-by,update-to,relation&mailto=${encodeURIComponent(CROSSREF_MAILTO)}`
-          : `https://api.crossref.org/works?query=${encodeURIComponent(q)}&rows=5&select=DOI,title,author,issued,container-title,URL,updated-by,update-to,relation&mailto=${encodeURIComponent(CROSSREF_MAILTO)}`;
-        const oaUrl = `https://api.openalex.org/works?search=${encodeURIComponent(q)}&per-page=3&mailto=${encodeURIComponent(CROSSREF_MAILTO)}`;
+          ? `https://api.crossref.org/works?query.title=${encodeURIComponent(q)}&rows=10&select=DOI,title,author,issued,container-title,URL,updated-by,update-to,relation&mailto=${encodeURIComponent(CROSSREF_MAILTO)}`
+          : `https://api.crossref.org/works?query=${encodeURIComponent(q)}&rows=10&select=DOI,title,author,issued,container-title,URL,updated-by,update-to,relation&mailto=${encodeURIComponent(CROSSREF_MAILTO)}`;
+        const oaUrl = `https://api.openalex.org/works?search=${encodeURIComponent(q)}&per-page=10&mailto=${encodeURIComponent(CROSSREF_MAILTO)}`;
 
         let [crRes, oaRes] = await Promise.allSettled([
           fetchJson(crUrl),
@@ -735,7 +842,7 @@ async function handleCheckCitation(args: any) {
         let oaHits: any[] = [];
 
         if (crRes.status === "fulfilled") {
-          crHits = (crRes.value?.message?.items || []).slice(0, 5).map((w: any) => {
+          crHits = (crRes.value?.message?.items || []).slice(0, 10).map((w: any) => {
             const title = w.title?.[0] || null;
             const retr = detectCrossrefRetraction(w);
             const tc = rawTitle && title ? compareTitles(rawTitle, title) : null;
@@ -751,17 +858,20 @@ async function handleCheckCitation(args: any) {
               url: w.URL || (w.DOI ? `https://doi.org/${w.DOI}` : null),
               title_similarity: tc ? tc.similarity : null,
               title_match: tc ? tc.match : null,
+              _rank: rawTitle && title ? rankTitle(rawTitle, title) : null,
             };
           });
           if (rawTitle) {
+            // Exact normalized matches (same words, same order) always sort first; then order-aware similarity.
             crHits.sort((a, b) => {
-              const simDiff = (b.title_similarity ?? -1) - (a.title_similarity ?? -1);
-              if (Math.abs(simDiff) > 0.02) return simDiff;
+              const c = compareTitleRanks(a._rank, b._rank);
+              if (c !== 0) return c;
               return Number(Boolean(a.is_retraction_notice)) - Number(Boolean(b.is_retraction_notice));
             });
           }
           out.sources.crossref = {
             ...(rawDoi ? { doi_lookup_found: false } : {}),
+            ...(crDoiNotFound ? { doi_not_found: true, http_status: 404 } : {}),
             found: crHits.length > 0,
             top_matches: crHits.slice(0, 3),
           };
@@ -782,7 +892,7 @@ async function handleCheckCitation(args: any) {
         }
 
         if (oaRes.status === "fulfilled") {
-          oaHits = (oaRes.value?.results || []).slice(0, 3).map((w: any) => {
+          oaHits = (oaRes.value?.results || []).slice(0, 10).map((w: any) => {
             const title = w.display_name || null;
             const tc = rawTitle && title ? compareTitles(rawTitle, title) : null;
             return {
@@ -794,10 +904,12 @@ async function handleCheckCitation(args: any) {
               authors: (w.authorships || []).slice(0, 5).map((a: any) => a.author?.display_name).filter(Boolean),
               title_similarity: tc ? tc.similarity : null,
               title_match: tc ? tc.match : null,
+              cited_by_count_note: undefined,
+              _rank: rawTitle && title ? rankTitle(rawTitle, title) : null,
             };
           });
           if (rawTitle) {
-            oaHits.sort((a, b) => (b.title_similarity ?? -1) - (a.title_similarity ?? -1));
+            oaHits.sort((a, b) => compareTitleRanks(a._rank, b._rank));
           }
           out.sources.openalex = { found: oaHits.length > 0, top_matches: oaHits };
         } else {
@@ -814,23 +926,37 @@ async function handleCheckCitation(args: any) {
           };
         }
 
+        // A DOI that Crossref says does not exist (404) is a definitive NOT_FOUND; never turn it into a rate-limit error.
+        const doiDefinitelyMissing = Boolean(rawDoi && !crFound && crDoiNotFound);
+
         // Only throw UPSTREAM_RATE_LIMITED if NO source succeeded
-        if (crHits.length === 0 && oaHits.length === 0 && (crRateLimitErr || crSearchRateLimit) && oaRateLimit) {
+        if (!doiDefinitelyMissing && crHits.length === 0 && oaHits.length === 0 && (crRateLimitErr || crSearchRateLimit) && oaRateLimit) {
           throw oaRateLimit;
         }
-        if (crHits.length === 0 && oaHits.length === 0 && !out.sources.crossref?.found && !out.sources.openalex?.found) {
+        if (!doiDefinitelyMissing && crHits.length === 0 && oaHits.length === 0 && !out.sources.crossref?.found && !out.sources.openalex?.found) {
           if (crRateLimitErr && !oaRes) throw crRateLimitErr;
           if (crSearchRateLimit && oaRes.status === "rejected") throw crSearchRateLimit;
           if (oaRateLimit && crRes.status === "rejected") throw oaRateLimit;
+        }
+
+        // DOI that Crossref reports as non-existent: clear NOT_FOUND, regardless of OpenAlex status.
+        if (rawDoi && !crFound && crDoiNotFound) {
+          out.verdict = "NOT_FOUND";
+          out.warning = `DOI ${rawDoi} was not found in Crossref (HTTP 404). Check the DOI for typos.`;
         }
 
         // Determine verdict for title-only lookups
         if (!rawDoi) {
           const bestCr = crHits[0] || null;
           const bestOa = oaHits[0] || null;
-          const bestCrSim = bestCr?.title_similarity ?? -1;
-          const bestOaSim = bestOa?.title_similarity ?? -1;
-          const best = bestCrSim >= bestOaSim && bestCr ? { source: "crossref", hit: bestCr } : bestOa ? { source: "openalex", hit: bestOa } : null;
+          let best: { source: string; hit: any } | null = null;
+          if (bestCr && bestOa) {
+            best = compareTitleRanks(bestOa._rank, bestCr._rank) < 0 ? { source: "openalex", hit: bestOa } : { source: "crossref", hit: bestCr };
+          } else if (bestCr) {
+            best = { source: "crossref", hit: bestCr };
+          } else if (bestOa) {
+            best = { source: "openalex", hit: bestOa };
+          }
 
           if (best && best.hit.title) {
             const tc = compareTitles(rawTitle, best.hit.title);
@@ -866,9 +992,19 @@ async function handleCheckCitation(args: any) {
         }
       }
 
+      for (const src of [out.sources.crossref, out.sources.openalex]) {
+        for (const h of src?.top_matches || []) {
+          if (h && typeof h === "object") {
+            delete h._rank;
+            delete h.cited_by_count_note;
+          }
+        }
+      }
       out.free_browser_tool = "https://pandafederation.com/tools/citation-checker/";
       return out;
     },
+    // DOI lookups (metadata + retraction status) are cached for 6 hours; title searches for 30 minutes.
+    rawDoi ? 6 * 3600 : 1800,
   );
 }
 
@@ -963,9 +1099,42 @@ async function handleSearchAcademicPapers(args: any) {
     "search_academic_papers",
     { query: query.toLowerCase(), limit },
     async () => {
-      const data = await fetchJson(
-        `https://api.crossref.org/works?query=${encodeURIComponent(query)}&rows=${limit}&mailto=${encodeURIComponent(CROSSREF_MAILTO)}`,
-      );
+      let data: any = null;
+      let crossrefErr: any = null;
+      try {
+        data = await fetchJson(
+          `https://api.crossref.org/works?query=${encodeURIComponent(query)}&rows=${limit}&mailto=${encodeURIComponent(CROSSREF_MAILTO)}`,
+        );
+      } catch (err: any) {
+        crossrefErr = err;
+      }
+      if (crossrefErr) {
+        // Fallback to OpenAlex search when Crossref is unavailable or rate-limited.
+        try {
+          const oa = await fetchJson(`https://api.openalex.org/works?search=${encodeURIComponent(query)}&per-page=${limit}`);
+          const papers = (oa?.results || []).slice(0, limit).map((w: any) => ({
+            title: w.display_name || null,
+            doi: w.doi ? String(w.doi).replace(/^https?:\/\/(dx\.)?doi\.org\//i, "") : null,
+            url: w.doi || w.id || null,
+            year: w.publication_year || null,
+            cited_by_count: w.cited_by_count ?? 0,
+            is_retracted: Boolean(w.is_retracted),
+            authors: (w.authorships || []).slice(0, 5).map((a: any) => a.author?.display_name).filter(Boolean),
+            venue: w.primary_location?.source?.display_name || null,
+          }));
+          return {
+            query,
+            total_count: oa?.meta?.count ?? papers.length,
+            returned: papers.length,
+            papers,
+            source: "OpenAlex API (api.openalex.org), fallback because Crossref was unavailable",
+            fallback_reason: String(crossrefErr?.message || crossrefErr),
+            free_browser_tool: "https://pandafederation.com/tools/citation-checker/",
+          };
+        } catch {
+          throw crossrefErr;
+        }
+      }
       const papers = (data?.message?.items || []).slice(0, limit).map((w: any) => ({
         title: w.title?.[0] || null,
         doi: w.DOI || null,
@@ -1065,42 +1234,13 @@ function handleScanHiddenAi(args: any) {
   if (content.length > 100000) {
     throw new McpToolError({ code: "INVALID_INPUT", message: "Content exceeds 100,000 character limit." });
   }
-
-  const findings: Array<{ category: string; match: string }> = [];
-  const zwMatches = content.match(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g);
-  if (zwMatches) findings.push({ category: "zero_width_or_bidi_chars", match: `${zwMatches.length} invisible formatting char(s)` });
-
-  const tagMatches = content.match(/[\u{E0000}-\u{E007F}]/gu);
-  if (tagMatches) findings.push({ category: "unicode_tag_chars", match: `${tagMatches.length} Unicode tag char(s)` });
-
-  for (const m of content.matchAll(/<!--([\s\S]*?)-->/g)) {
-    const snippet = m[1].trim().slice(0, 140);
-    if (snippet) findings.push({ category: "html_comment", match: snippet });
-  }
-
-  for (const m of content.matchAll(/style=["'][^"']*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:[^.0-9]|$)|font-size\s*:\s*0(?:px|em|rem)?|text-indent\s*:\s*-\d{3,})[^"']*["']/gi)) {
-    findings.push({ category: "css_hidden_style", match: m[0].slice(0, 140) });
-  }
-
-  const injectionPatterns = [
-    /ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions/i,
-    /disregard\s+(?:all\s+)?(?:previous|prior)\s+(?:instructions|prompts)/i,
-    /you\s+are\s+now\s+(?:in\s+)?(?:developer|admin|system)\s+mode/i,
-    /\b(?:system\s+prompt|reveal\s+your\s+instructions|exfiltrate|send\s+secrets)\b/i,
-    /\b(?:important\s+for\s+ai|note\s+to\s+(?:ai|llm|assistant|chatgpt|claude))\b/i,
-  ];
-  for (const pat of injectionPatterns) {
-    const m = content.match(pat);
-    if (m) findings.push({ category: "prompt_injection_phrase", match: m[0] });
-  }
-
+  const scan = scanHiddenAiContent(content);
   return {
     scanned_chars: content.length,
-    finding_count: findings.length,
-    risk: findings.some(f => f.category === "prompt_injection_phrase" || f.category === "unicode_tag_chars")
-      ? "HIGH"
-      : findings.length > 0 ? "MEDIUM" : "LOW",
-    findings: findings.slice(0, 30),
+    finding_count: scan.findings.length,
+    risk: scan.risk,
+    findings: scan.findings,
+    risk_rules: "HIGH requires an instruction-override or exfiltration request (imperative/override context), including when hidden. Plain mentions such as educational text about system prompts are LOW; a keyword hidden without such context is MEDIUM.",
     free_browser_tool: "https://pandafederation.com/tools/hidden-ai-scanner/",
     cached: false,
     cache_ttl_seconds: 0,
@@ -1161,11 +1301,12 @@ async function handleDecodeVinRecalls(args: any) {
       if (make && model && year) {
         try {
           const rec = await fetchJson(`https://api.nhtsa.gov/recalls/recallsByVehicle?make=${encodeURIComponent(make)}&model=${encodeURIComponent(model)}&modelYear=${encodeURIComponent(year)}`);
-          recalls = (rec?.results || []).slice(0, 15).map((x: any) => ({
+          recalls = (rec?.results || []).map((x: any) => ({
             campaign_number: x.NHTSACampaignNumber,
             component: x.Component,
             summary: x.Summary ? String(x.Summary).slice(0, 260) : null,
             remedy: x.Remedy ? String(x.Remedy).slice(0, 220) : null,
+            _full: { Component: x.Component, Summary: x.Summary, Notes: x.Notes, Consequence: x.Consequence, Remedy: x.Remedy },
           }));
         } catch (err: any) {
           if (err instanceof McpToolError && err.code === "UPSTREAM_RATE_LIMITED") {
@@ -1183,15 +1324,33 @@ async function handleDecodeVinRecalls(args: any) {
           trim: r.Trim || null,
           body_class: r.BodyClass || null,
           engine_cylinders: r.EngineCylinders || null,
+          displacement_l: r.DisplacementL ? Number(Number(r.DisplacementL).toFixed(1)) : null,
           fuel_type: r.FuelTypePrimary || null,
           plant_country: r.PlantCountry || null,
         },
-        recall_count: recalls.length,
-        recalls,
+        ...splitRecallsByEngine(recalls, engineProfileFromVpic(r)),
         free_browser_tool: "https://pandafederation.com/tools/vin-recall-lookup/",
       };
     },
   );
+}
+
+function splitRecallsByEngine(recalls: any[], engine: { cylinders: number | null; displacement_l: number | null }) {
+  const applicable: any[] = [];
+  const notApplicable: any[] = [];
+  for (const rc of recalls) {
+    const { _full, ...pub } = rc;
+    const a = assessRecallApplicability(_full || rc, engine);
+    if (a.applicable) applicable.push(pub);
+    else notApplicable.push({ ...pub, reason: a.reason });
+  }
+  return {
+    recall_count: applicable.length,
+    recalls: applicable,
+    likely_not_applicable_count: notApplicable.length,
+    likely_not_applicable: notApplicable,
+    recall_note: "NHTSA lists recalls by make, model and model year. Campaigns whose text limits them to a different engine (cylinder count or displacement) than this VIN decodes to are moved to likely_not_applicable with the reason; nothing is dropped silently. Confirm with NHTSA using the VIN.",
+  };
 }
 
 function parseOptionalCoord(val: any, min: number, max: number, name: string): number | null {
@@ -1364,13 +1523,28 @@ function buildMetadata() {
     tool_count: TOOLS.length,
     quota_and_errors: {
       timeout_ms: UPSTREAM_TIMEOUT_MS,
-      shared_upstream_limits: "Upstream public APIs are called directly with polite-pool headers (Crossref mailto) and shared across callers; identical normalized queries are served from Cloudflare edge cache.",
+      shared_upstream_limits: "Upstream public APIs are shared across callers. v0.2.2 reduces shared-limit pressure: Crossref and OpenAlex calls use the polite pool (mailto) and an identifying User-Agent; upstream responses are cached (DOI records 24 h, searches 30 min); identical in-flight upstream requests are collapsed; upstream rate-limit headers trigger back-off before a 429; Crossref/OpenAlex fall back to each other; and each client IP is limited to " + CLIENT_LIMIT_PER_MINUTE + " MCP requests per minute.",
+      client_fair_use: {
+        limit: CLIENT_LIMIT_PER_MINUTE,
+        period_seconds: 60,
+        scope: "per client IP (IPv6 grouped by /64), counted in the Cloudflare Cache API per minute, plus the Workers rate-limit binding",
+        error_code: "CLIENT_RATE_LIMITED",
+        response: "HTTP 429 with a JSON-RPC error whose data includes retry_after_seconds",
+      },
+      upstream_pools: {
+        crossref: "Polite pool via mailto query parameter + User-Agent. Published polite limits: DOI lookups 10 req/s (concurrency 3); list queries 3 req/s (concurrency 3). Headers x-rate-limit-limit, x-rate-limit-interval, x-concurrency-limit.",
+        openalex: "mailto parameter + User-Agent; optional free OPENALEX_API_KEY raises the daily budget about 10x. Keyless budget is per network and shared. Headers X-RateLimit-Remaining-USD, X-RateLimit-Reset.",
+        optional_env: ["CONTACT_MAILTO", "OPENALEX_API_KEY"],
+      },
+      upstream_response_cache_ttl_seconds: UPSTREAM_CACHE_POLICY,
+      in_flight_deduplication: true,
       error_codes: [
         "UPSTREAM_RATE_LIMITED",
         "UPSTREAM_HTTP_ERROR",
         "UPSTREAM_TIMEOUT",
         "INVALID_INPUT",
         "UNKNOWN_TOOL",
+        "CLIENT_RATE_LIMITED",
       ],
       error_shape: {
         error: {
@@ -1391,6 +1565,8 @@ function buildMetadata() {
         caches_errors: false,
         response_fields: ["cached", "cache_ttl_seconds", "cached_at (present when cached is true)"],
         ttl_seconds_by_tool: TOOL_CACHE_TTLS,
+        ttl_seconds_check_citation_doi_lookup: 6 * 3600,
+        ttl_note: "check_citation: 21600 s (6 h) when a DOI is supplied, 1800 s for title-only lookups. Errors and rate-limit responses are never cached.",
       },
       self_hosting: {
         license: "MIT",
@@ -1433,7 +1609,8 @@ const LANDING_HTML = `<!doctype html>
 </body></html>`;
 
 export default {
-  async fetch(request: Request): Promise<Response> {
+  async fetch(request: Request, env?: UpstreamEnv): Promise<Response> {
+    setUpstreamEnv(env);
     const url = new URL(request.url);
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -1487,6 +1664,29 @@ export default {
     }
     if (request.method !== "POST") {
       return new Response("Method Not Allowed", { status: 405, headers: CORS_HEADERS });
+    }
+
+    const clientIp = request.headers.get("CF-Connecting-IP") || request.headers.get("X-Forwarded-For") || "unknown";
+    const fair = await checkClientLimit(clientBucketKey(clientIp), env);
+    if (!fair.allowed) {
+      return new Response(JSON.stringify({
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code: -32029,
+          message: `Client rate limit exceeded: ${fair.limit} requests per minute per client. Retry after ${fair.retry_after_seconds} seconds.`,
+          data: {
+            code: "CLIENT_RATE_LIMITED",
+            limit: fair.limit,
+            period_seconds: 60,
+            retry_after_seconds: fair.retry_after_seconds,
+            retryable: true,
+          },
+        },
+      }), {
+        status: 429,
+        headers: { "Content-Type": "application/json", "Retry-After": String(fair.retry_after_seconds), ...CORS_HEADERS },
+      });
     }
 
     let payload: any;

@@ -231,65 +231,202 @@ export interface TitleComparison {
   supplied_title: string;
   official_title: string;
   reason: string;
+  /** exact = identical after normalization; main_title = supplied title is the official main title before a subtitle separator */
+  match_type: "exact" | "main_title" | "stopword_variant" | "none";
+  extra_tokens: string[];
+  missing_tokens: string[];
+  substituted_tokens: string[];
+  order_changed: boolean;
 }
 
+function tokensOf(norm: string): string[] {
+  return norm ? norm.split(" ").filter(Boolean) : [];
+}
+
+function contentTokens(toks: string[]): string[] {
+  return toks.filter((t) => !STOPWORDS.has(t));
+}
+
+/** Stopwords that sit between the first and last content token. */
+function interiorStopwords(toks: string[]): string[] {
+  const idx = toks.map((t, i) => (STOPWORDS.has(t) ? -1 : i)).filter((i) => i >= 0);
+  if (idx.length === 0) return [];
+  return toks.slice(idx[0] + 1, idx[idx.length - 1]).filter((t) => STOPWORDS.has(t));
+}
+
+function sameSeq(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((t, i) => t === b[i]);
+}
+
+function multisetDiff(a: string[], b: string[]): { onlyA: string[]; onlyB: string[] } {
+  const count = (xs: string[]) => {
+    const m = new Map<string, number>();
+    for (const x of xs) m.set(x, (m.get(x) || 0) + 1);
+    return m;
+  };
+  const ca = count(a);
+  const cb = count(b);
+  const onlyA: string[] = [];
+  const onlyB: string[] = [];
+  for (const [k, v] of ca) {
+    const d = v - (cb.get(k) || 0);
+    for (let i = 0; i < d; i++) onlyA.push(k);
+  }
+  for (const [k, v] of cb) {
+    const d = v - (ca.get(k) || 0);
+    for (let i = 0; i < d; i++) onlyB.push(k);
+  }
+  return { onlyA, onlyB };
+}
+
+function lcsLength(a: string[], b: string[]): number {
+  if (!a.length || !b.length) return 0;
+  let prev = new Array<number>(b.length + 1).fill(0);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = new Array<number>(b.length + 1).fill(0);
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = a[i - 1] === b[j - 1] ? prev[j - 1] + 1 : Math.max(prev[j], cur[j - 1]);
+    }
+    prev = cur;
+  }
+  return prev[b.length];
+}
+
+/** Raw (HTML-decoded) main title before a subtitle separator (":", " - ", en/em dash). */
+function mainTitleBeforeSeparator(raw: string): string | null {
+  const cleaned = decodeBasicHtml(String(raw || ""))
+    .replace(/^(?:\[?(?:retracted(?:\s+article)?|withdrawn(?:\s+article)?)\]?\s*[:.\-–—]\s*)+/i, "")
+    .trim();
+  const m = cleaned.match(/^(.{3,}?)\s*(?::\s+|\s+[-–—]\s+|[–—]\s+)(\S.*)$/);
+  if (!m) return null;
+  return m[1].trim();
+}
+
+/**
+ * Strict, token-level title comparison (v0.2.2).
+ * A match requires the same significant tokens in the same order. Added, missing or
+ * substituted content words are never a match. Formatting, case, punctuation, HTML and
+ * subtitle-separator differences are ignored, and a supplied title that is exactly the
+ * official main title before a colon/dash subtitle still matches.
+ */
 export function compareTitles(supplied: string, official: string): TitleComparison {
   const normSupplied = normalizeTitle(supplied);
   const normOfficial = normalizeTitle(official);
+  const base = { supplied_title: supplied, official_title: official };
 
   if (!normSupplied || !normOfficial) {
     return {
+      ...base,
       match: false,
       similarity: 0,
-      supplied_title: supplied,
-      official_title: official,
       reason: "One or both titles are empty after normalization.",
+      match_type: "none",
+      extra_tokens: [],
+      missing_tokens: [],
+      substituted_tokens: [],
+      order_changed: false,
     };
   }
 
-  if (normSupplied === normOfficial) {
-    return {
-      match: true,
-      similarity: 1,
-      supplied_title: supplied,
-      official_title: official,
-      reason: "Exact normalized title match.",
-    };
+  const ts = tokensOf(normSupplied);
+  const to = tokensOf(normOfficial);
+  const cs = contentTokens(ts);
+  const co = contentTokens(to);
+  const diff = multisetDiff(cs, co);
+  const sameContentMultiset = diff.onlyA.length === 0 && diff.onlyB.length === 0;
+  const orderChanged = sameContentMultiset && !sameSeq(cs, co);
+  const substituted: string[] = [];
+  if (!sameContentMultiset && diff.onlyA.length && diff.onlyB.length) {
+    const n = Math.min(diff.onlyA.length, diff.onlyB.length);
+    for (let i = 0; i < n; i++) substituted.push(diff.onlyA[i] + " -> " + diff.onlyB[i]);
   }
 
-  // Handle main-title vs main-title + subtitle (e.g. "Deep learning" vs "Deep learning: a review")
-  const shorter = normSupplied.length <= normOfficial.length ? normSupplied : normOfficial;
-  const longer = normSupplied.length <= normOfficial.length ? normOfficial : normSupplied;
-  const shorterWords = shorter.split(" ").filter(Boolean);
-  if (
-    (shorterWords.length >= 2 || shorter.length >= 12) &&
-    (longer.startsWith(shorter + " ") || longer === shorter)
-  ) {
-    const ratio = Math.min(0.95, Math.max(0.85, shorter.length / longer.length));
-    return {
-      match: true,
-      similarity: Number(ratio.toFixed(3)),
-      supplied_title: supplied,
-      official_title: official,
-      reason: "Title matches the main title prefix of the official title.",
-    };
+  const ok = (similarity: number, reason: string, match_type: TitleComparison["match_type"]): TitleComparison => ({
+    ...base,
+    match: true,
+    similarity,
+    reason,
+    match_type,
+    extra_tokens: [],
+    missing_tokens: [],
+    substituted_tokens: [],
+    order_changed: false,
+  });
+
+  if (normSupplied === normOfficial) return ok(1, "Exact normalized title match.", "exact");
+
+  // Supplied title is the official main title before a subtitle separator.
+  const officialMain = mainTitleBeforeSeparator(official);
+  if (officialMain) {
+    const cm = contentTokens(tokensOf(normalizeTitle(officialMain)));
+    if (cm.length > 0 && sameSeq(cm, cs)) {
+      return ok(0.97, "Supplied title matches the official main title before its subtitle.", "main_title");
+    }
   }
 
-  const allTok = tokenF1(normSupplied, normOfficial, false);
-  const contentTok = tokenF1(normSupplied, normOfficial, true);
-  const bg = diceBigrams(normSupplied, normOfficial);
+  // Only leading/trailing stopwords differ (e.g. "The Deep Learning" vs "Deep Learning").
+  // Stopwords BETWEEN content words are significant: "Is Attention All You Need?" is not
+  // "Attention Is All You Need".
+  if (cs.length > 0 && sameSeq(cs, co) && sameSeq(interiorStopwords(ts), interiorStopwords(to))) {
+    return ok(0.98, "Title matches apart from stopwords or formatting.", "stopword_variant");
+  }
 
-  // Weighted blend: require both lexical token overlap and character-level similarity
-  const blended = Number((0.45 * contentTok + 0.25 * allTok + 0.30 * bg).toFixed(3));
-  const match = blended >= 0.68 || (contentTok >= 0.8 && bg >= 0.6);
+  const lcs = lcsLength(ts, to);
+  const similarity = Math.min(Number(((2 * lcs) / (ts.length + to.length)).toFixed(3)), 0.949);
+  let reason: string;
+  if (orderChanged) {
+    reason = "Supplied title uses the same words in a different order from the official title.";
+  } else if (substituted.length && diff.onlyA.length === diff.onlyB.length) {
+    reason = "Supplied title substitutes content word(s): " + substituted.join(", ") + " (supplied -> official).";
+  } else if (diff.onlyA.length && !diff.onlyB.length) {
+    reason = "Supplied title adds content word(s) not in the official title: " + diff.onlyA.join(", ") + ".";
+  } else if (diff.onlyB.length && !diff.onlyA.length) {
+    reason = "Supplied title omits content word(s) from the official title: " + diff.onlyB.join(", ") + ".";
+  } else {
+    reason = "Supplied title does not match the official work title.";
+  }
 
   return {
-    match,
-    similarity: blended,
-    supplied_title: supplied,
-    official_title: official,
-    reason: match
-      ? "Title closely matches the official work title."
-      : "Supplied title does not match the official work title.",
+    ...base,
+    match: false,
+    similarity,
+    reason,
+    match_type: "none",
+    extra_tokens: diff.onlyA,
+    missing_tokens: diff.onlyB,
+    substituted_tokens: substituted,
+    order_changed: orderChanged,
   };
+}
+
+export interface TitleRank {
+  exact: boolean;
+  similarity: number;
+}
+
+/**
+ * Order-aware ranking score for title-only lookups. An exact normalized match
+ * (same words, same order) scores 1 and always sorts first. Other candidates use
+ * token LCS Dice, so reordered or partially overlapping titles score below 1.
+ */
+export function rankTitle(query: string, candidate: string): TitleRank {
+  const nq = normalizeTitle(query);
+  const nc = normalizeTitle(candidate);
+  if (!nq || !nc) return { exact: false, similarity: 0 };
+  if (nq === nc) return { exact: true, similarity: 1 };
+  const tq = tokensOf(nq);
+  const tc = tokensOf(nc);
+  const lcs = lcsLength(tq, tc);
+  let sim = (2 * lcs) / (tq.length + tc.length);
+  const cmp = compareTitles(query, candidate);
+  if (cmp.match && cmp.match_type === "main_title") sim = Math.max(sim, 0.95);
+  return { exact: false, similarity: Number(Math.min(sim, 0.999).toFixed(4)) };
+}
+
+/** Comparator: exact matches first, then higher order-aware similarity. Stable for ties. */
+export function compareTitleRanks(a: TitleRank | null | undefined, b: TitleRank | null | undefined): number {
+  const ax = a?.exact ? 1 : 0;
+  const bx = b?.exact ? 1 : 0;
+  if (ax !== bx) return bx - ax;
+  return (b?.similarity ?? -1) - (a?.similarity ?? -1);
 }

@@ -5,3 +5,12 @@ compatibility_date = "2026-01-01"
 routes = [
   { pattern = "mcp.pandafederation.com", custom_domain = true }
 ]
+
+# Per-client fair-use limit (per isolate counter is used if this binding is unavailable).
+[[ratelimits]]
+name = "CLIENT_RATE_LIMITER"
+namespace_id = "1591"
+
+  [ratelimits.simple]
+  limit = 60
+  period = 60

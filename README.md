@@ -1,4 +1,4 @@
-# Panda Federation Public Remote MCP Server (v0.2.0)
+# Panda Federation Public Remote MCP Server (v0.2.2)
 
 **What it is:** A **$0 free, 100% keyless** Streamable HTTP MCP server hosted at `https://mcp.pandafederation.com/mcp` exposing **9 read-only public-data and security tools** backed by official free APIs (Crossref polite pool, OpenAlex, Grants.gov, FederalRegister.gov, Cloudflare DNS-over-HTTPS, CPSC, NHTSA, USGS Earthquakes) plus pure-JS hidden AI instruction scanning.
 
@@ -36,14 +36,14 @@ curl -s https://mcp.pandafederation.com/mcp \
 
 | Tool | Official Upstream Source | Edge Cache TTL |
 | --- | --- | --- |
-| `check_citation` | Crossref API (polite pool) & OpenAlex API | 600s (10 min) |
-| `search_federal_grants` | Grants.gov Official API | 600s (10 min) |
-| `search_federal_register` | FederalRegister.gov Official API | 600s (10 min) |
-| `search_academic_papers` | Crossref Official API (polite pool) | 600s (10 min) |
-| `audit_email_security` | Cloudflare DNS-over-HTTPS | 300s (5 min) |
+| `check_citation` | Crossref API (polite pool) & OpenAlex API | 21600s (6 h) for DOI lookups; 1800s (30 min) for title-only |
+| `search_federal_grants` | Grants.gov Official API | 1800s (30 min) |
+| `search_federal_register` | FederalRegister.gov Official API | 1800s (30 min) |
+| `search_academic_papers` | Crossref Official API (polite pool) | 1800s (30 min) |
+| `audit_email_security` | Cloudflare DNS-over-HTTPS | 900s (15 min) |
 | `scan_hidden_ai_instructions` | Pure-JS local analysis (no external call) | 0s (not cached) |
-| `search_us_product_recalls` | US CPSC Official Recall API (`saferproducts.gov`) | 600s (10 min) |
-| `decode_vin_recalls` | NHTSA vPIC & Recalls Official APIs | 600s (10 min) |
+| `search_us_product_recalls` | US CPSC Official Recall API (`saferproducts.gov`) | 1800s (30 min) |
+| `decode_vin_recalls` | NHTSA vPIC & Recalls Official APIs | 21600s (6 h) |
 | `search_usgs_earthquakes` | USGS Earthquake Hazards GeoJSON API (`earthquake.usgs.gov`) | 300s (5 min) |
 
 ## Quota, Caching & Structured Error Policy
@@ -408,8 +408,33 @@ All examples below were captured from live `v0.2.0` runs against `https://mcp.pa
 
 ## Self-Hosting
 
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/pandadad0214/panda-public-mcp)
+
 ```bash
 git clone https://github.com/pandadad0214/panda-public-mcp.git
 cd panda-public-mcp
+npm install
+npx wrangler login
 npx wrangler deploy
+
+# Optional secrets (leave unset to stay keyless with the default contact email)
+npx wrangler secret put CONTACT_MAILTO      # your email for the Crossref/OpenAlex polite pools
+npx wrangler secret put OPENALEX_API_KEY    # your own free OpenAlex API key (about 10x the keyless daily budget)
 ```
+
+Your endpoint is `https://<your-worker>.workers.dev/mcp`. Remove the `routes` entry in `wrangler.toml` before deploying if you do not own `mcp.pandafederation.com`.
+
+## Limits and fair use (v0.2.2)
+
+- **Per-client fair use:** 60 MCP requests per minute per client IP (IPv6 grouped by /64), enforced with the Cloudflare Workers rate-limiting binding plus a per-minute counter in the Cache API. Over the limit the server returns HTTP 429 with JSON error code `CLIENT_RATE_LIMITED` and `retry_after_seconds`.
+- **Polite pools:** every Crossref and OpenAlex request sends `mailto` and an identifying `User-Agent`. Crossref polite pool: DOI lookups 10 req/s (concurrency 3), list queries 3 req/s (concurrency 3). OpenAlex keyless: about $0.10/day per network and 10 req/s; a free key: about $1/day and 30 req/s.
+- **Caching:** tool results are cached as listed above. Upstream responses are cached too: Crossref/OpenAlex DOI records 24 h, searches 30 min, NHTSA vPIC 24 h, NHTSA recalls 6 h, Grants.gov/Federal Register/CPSC 30 min, DNS 15 min, USGS 5 min.
+- **De-duplication:** identical upstream requests already in flight share one call.
+- **Back-off:** upstream rate-limit headers and 429 responses put that host in a short back-off instead of retrying immediately.
+- **Fallbacks:** when Crossref is rate-limited, DOI lookups in `check_citation` and `search_academic_papers` fall back to OpenAlex; title-only checks use Crossref when OpenAlex is limited. A DOI Crossref reports missing returns `NOT_FOUND`.
+
+## v0.2.2 changes
+
+- `check_citation`: token-level title comparison, so added or substituted content words return `TITLE_MISMATCH`; exact normalized titles always rank first in title-only lookups; a missing DOI returns `NOT_FOUND` even when OpenAlex is rate-limited.
+- `scan_hidden_ai_instructions`: educational mentions of "system prompt" are LOW; HIGH requires override or exfiltration context.
+- `decode_vin_recalls`: recalls whose text limits them to a different engine move to `likely_not_applicable` with a reason.
