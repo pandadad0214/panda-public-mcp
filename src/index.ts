@@ -1438,6 +1438,12 @@ export default {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
+    if (url.pathname === "/.well-known/openai-apps-challenge") {
+      return new Response("aC2yC8rlxq25MrIVacQLkwx3JZEDc5SO8YVwo4w-GOg", {
+        status: 200,
+        headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
+      });
+    }
     if (url.pathname === "/health") {
       return new Response(JSON.stringify({ ok: true, server: SERVER_INFO, tools: TOOLS.length }), {
         headers: { "Content-Type": "application/json", ...CORS_HEADERS },
