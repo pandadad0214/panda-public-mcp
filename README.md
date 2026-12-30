@@ -8,6 +8,8 @@
 - **Machine-readable metadata (quota, error shape, cache TTLs & worked examples):** `https://mcp.pandafederation.com/metadata.json` (or `GET /` with `Accept: application/json`)
 - **Documentation & client configs:** https://pandafederation.com/mcp/remote/
 - **License & Pricing:** MIT, **$0 free** (self-hostable on your own Cloudflare Workers account for dedicated upstream limits)
+- **Product page:** [pandafederation.com/mcp/remote](https://pandafederation.com/mcp/remote/?utm_source=github&utm_medium=readme&utm_campaign=panda-public-mcp)
+- Follow on X: [@PandaFedHQ](https://x.com/PandaFedHQ)
 
 ## Quick Connect
 
