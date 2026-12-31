@@ -430,3 +430,47 @@ export function compareTitleRanks(a: TitleRank | null | undefined, b: TitleRank 
   if (ax !== bx) return bx - ax;
   return (b?.similarity ?? -1) - (a?.similarity ?? -1);
 }
+
+export interface RankedWork {
+  doi?: string | null;
+  cited_by_count?: number | null;
+  year?: number | null;
+}
+
+function citationCount(v: unknown): number {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * If both sources returned the same DOI, rank that work by the higher citation
+ * count reported for it. Does not change the per-source cited_by_count fields.
+ */
+export function shareCitationCounts(works: (RankedWork & { _rankCitations?: number })[]): void {
+  const counts = new Map<string, number>();
+  for (const w of works) {
+    const d = w.doi ? String(w.doi).trim().toLowerCase() : "";
+    if (d) counts.set(d, Math.max(counts.get(d) || 0, citationCount(w.cited_by_count)));
+  }
+  for (const w of works) {
+    const d = w.doi ? String(w.doi).trim().toLowerCase() : "";
+    w._rankCitations = d ? counts.get(d) || 0 : citationCount(w.cited_by_count);
+  }
+}
+
+/** Exact normalized titles first; among those, more cited, then older. Otherwise title similarity. */
+export function compareCitationHits(
+  a: { _rank?: TitleRank | null; _rankCitations?: number; cited_by_count?: number | null; year?: number | null },
+  b: { _rank?: TitleRank | null; _rankCitations?: number; cited_by_count?: number | null; year?: number | null },
+): number {
+  const c = compareTitleRanks(a._rank, b._rank);
+  if (c !== 0) return c;
+  if (!a._rank?.exact || !b._rank?.exact) return 0;
+  const ac = a._rankCitations ?? citationCount(a.cited_by_count);
+  const bc = b._rankCitations ?? citationCount(b.cited_by_count);
+  if (ac !== bc) return bc - ac;
+  const ay = Number(a.year) || Infinity;
+  const by = Number(b.year) || Infinity;
+  if (ay !== by) return ay < by ? -1 : 1;
+  return 0;
+}

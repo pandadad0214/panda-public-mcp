@@ -1,4 +1,4 @@
-# Panda Federation Public Remote MCP Server (v0.2.3)
+# Panda Federation Public Remote MCP Server (v0.2.4)
 
 **What it is:** A **$0 free, 100% keyless** Streamable HTTP MCP server hosted at `https://mcp.pandafederation.com/mcp` exposing **9 read-only public-data and security tools** backed by official free APIs (Crossref polite pool, OpenAlex, Grants.gov, FederalRegister.gov, Cloudflare DNS-over-HTTPS, CPSC, NHTSA, USGS Earthquakes) plus pure-JS hidden AI instruction scanning.
 
@@ -9,6 +9,7 @@
 - **Documentation & client configs:** https://pandafederation.com/mcp/remote/
 - **License & Pricing:** MIT, **$0 free** (self-hostable on your own Cloudflare Workers account for dedicated upstream limits)
 - **Product page:** [pandafederation.com/mcp/remote](https://pandafederation.com/mcp/remote/?utm_source=github&utm_medium=readme&utm_campaign=panda-public-mcp)
+- [Independently reviewed by ReviewRamble](https://www.reviewramble.com/mcp-tools/panda-federation-mcp)
 - Follow on X: [@PandaFedHQ](https://x.com/PandaFedHQ)
 
 ## Quick Connect
@@ -440,7 +441,7 @@ npx wrangler secret put OPENALEX_API_KEY    # your own free OpenAlex API key (ab
 
 Your endpoint is `https://<your-worker>.workers.dev/mcp`. Remove the `routes` entry in `wrangler.toml` before deploying if you do not own `mcp.pandafederation.com`.
 
-## Limits and fair use (v0.2.3)
+## Limits and fair use (v0.2.4)
 
 - **Per-client fair use:** 60 MCP requests per minute per client IP (IPv6 grouped by /64), enforced with the Cloudflare Workers rate-limiting binding plus a per-minute counter in the Cache API. Over the limit the server returns HTTP 429 with JSON error code `CLIENT_RATE_LIMITED` and `retry_after_seconds`.
 - **Polite pools:** every Crossref and OpenAlex request sends `mailto` and an identifying `User-Agent`. Crossref polite pool: DOI lookups 10 req/s (concurrency 3), list queries 3 req/s (concurrency 3). OpenAlex keyless: about $0.10/day per network and 10 req/s; a free key: about $1/day and 30 req/s.
@@ -448,6 +449,11 @@ Your endpoint is `https://<your-worker>.workers.dev/mcp`. Remove the `routes` en
 - **De-duplication:** identical upstream requests already in flight share one call.
 - **Back-off:** upstream rate-limit headers and 429 responses put that host in a short back-off instead of retrying immediately.
 - **Fallbacks:** when Crossref is rate-limited, DOI lookups in `check_citation` and `search_academic_papers` fall back to OpenAlex; title-only checks use Crossref when OpenAlex is limited. A DOI Crossref reports missing returns `NOT_FOUND`.
+
+## v0.2.4 changes
+
+- Title searches compare exact normalized titles across Crossref and OpenAlex. Exact matches always rank first; among them, the more cited record wins, then the older record. For example, "Attention Is All You Need" returns the 2017 original. Applies to `check_citation` and `search_academic_papers`.
+- Crossref title results now include `cited_by_count`.
 
 ## v0.2.3 changes
 

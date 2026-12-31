@@ -1,5 +1,5 @@
 import { concernNotices, finalizeCitation, retractionTitle } from "./verdict.ts";
-import { compareTitles, compareTitleRanks, detectCrossrefRetraction, parseRetryAfter, rankTitle, type TitleRank } from "./citation.ts";
+import { compareTitles, compareTitleRanks, compareCitationHits, shareCitationCounts, detectCrossrefRetraction, parseRetryAfter, rankTitle, type TitleRank } from "./citation.ts";
 import { scanHiddenAiContent } from "./hidden.ts";
 import { assessRecallApplicability, engineProfileFromVpic } from "./vin.ts";
 import {
@@ -25,7 +25,7 @@ import {
 
 const SERVER_INFO = {
   name: "panda-public-mcp",
-  version: "0.2.3",
+  version: "0.2.4",
 };
 
 const SUPPORTED_PROTOCOL = "2025-03-26";
@@ -858,8 +858,8 @@ async function handleCheckCitation(args: any) {
       if (!rawDoi || !crFound) {
         const q = rawTitle || rawDoi;
         const crUrl = rawTitle
-          ? `https://api.crossref.org/works?query.title=${encodeURIComponent(q)}&rows=10&select=DOI,title,author,issued,container-title,URL,updated-by,update-to,relation&mailto=${encodeURIComponent(CROSSREF_MAILTO)}`
-          : `https://api.crossref.org/works?query=${encodeURIComponent(q)}&rows=10&select=DOI,title,author,issued,container-title,URL,updated-by,update-to,relation&mailto=${encodeURIComponent(CROSSREF_MAILTO)}`;
+          ? `https://api.crossref.org/works?query.title=${encodeURIComponent(q)}&rows=10&select=DOI,title,author,issued,container-title,URL,updated-by,update-to,relation,is-referenced-by-count&mailto=${encodeURIComponent(CROSSREF_MAILTO)}`
+          : `https://api.crossref.org/works?query=${encodeURIComponent(q)}&rows=10&select=DOI,title,author,issued,container-title,URL,updated-by,update-to,relation,is-referenced-by-count&mailto=${encodeURIComponent(CROSSREF_MAILTO)}`;
         const oaUrl = `https://api.openalex.org/works?search=${encodeURIComponent(q)}&per-page=10&mailto=${encodeURIComponent(CROSSREF_MAILTO)}`;
 
         let [crRes, oaRes] = await Promise.allSettled([
@@ -893,6 +893,7 @@ async function handleCheckCitation(args: any) {
               authors: (w.author || []).slice(0, 5).map((a: any) => [a.given, a.family].filter(Boolean).join(" ")).filter(Boolean),
               year: w.issued?.["date-parts"]?.[0]?.[0] || null,
               venue: w["container-title"]?.[0] || null,
+              cited_by_count: w["is-referenced-by-count"] ?? 0,
               retracted: retr.retracted,
               is_retraction_notice: retr.is_retraction_notice,
               retraction_notices: retr.notices,
@@ -968,6 +969,24 @@ async function handleCheckCitation(args: any) {
           };
         }
 
+        // Compare exact titles across both sources before truncating the Crossref list.
+        if (rawTitle) {
+          shareCitationCounts([...crHits, ...oaHits]);
+          const sortHits = (a: any, b: any) => {
+            const c = compareCitationHits(a, b);
+            if (c !== 0) return c;
+            return Number(Boolean(a.is_retraction_notice)) - Number(Boolean(b.is_retraction_notice));
+          };
+          crHits.sort(sortHits);
+          oaHits.sort(sortHits);
+          if (crRes.status === "fulfilled" && out.sources.crossref) {
+            out.sources.crossref.top_matches = crHits.slice(0, 3);
+          }
+          if (oaRes.status === "fulfilled" && out.sources.openalex) {
+            out.sources.openalex.top_matches = oaHits;
+          }
+        }
+
         // A DOI that Crossref says does not exist (404) is a definitive NOT_FOUND; never turn it into a rate-limit error.
         const doiDefinitelyMissing = Boolean(rawDoi && !crFound && crDoiNotFound);
 
@@ -993,7 +1012,7 @@ async function handleCheckCitation(args: any) {
           const bestOa = oaHits[0] || null;
           let best: { source: string; hit: any } | null = null;
           if (bestCr && bestOa) {
-            best = compareTitleRanks(bestOa._rank, bestCr._rank) < 0 ? { source: "openalex", hit: bestOa } : { source: "crossref", hit: bestCr };
+            best = compareCitationHits(bestOa, bestCr) < 0 ? { source: "openalex", hit: bestOa } : { source: "crossref", hit: bestCr };
           } else if (bestCr) {
             best = { source: "crossref", hit: bestCr };
           } else if (bestOa) {
@@ -1017,6 +1036,7 @@ async function handleCheckCitation(args: any) {
               doi: best.hit.doi || null,
               title: best.hit.title,
               year: best.hit.year || null,
+              cited_by_count: best.hit._rankCitations ?? best.hit.cited_by_count ?? 0,
               authors: best.hit.authors || [],
               retracted,
               ...(best.hit.retraction_notices?.length ? { retraction_notices: best.hit.retraction_notices } : {}),
@@ -1038,6 +1058,7 @@ async function handleCheckCitation(args: any) {
         for (const h of src?.top_matches || []) {
           if (h && typeof h === "object") {
             delete h._rank;
+            delete h._rankCitations;
             delete h.cited_by_count_note;
           }
         }
@@ -1167,7 +1188,7 @@ async function handleSearchAcademicPapers(args: any) {
       let crossrefErr: any = null;
       try {
         data = await fetchJson(
-          `https://api.crossref.org/works?query=${encodeURIComponent(query)}&rows=${limit}&mailto=${encodeURIComponent(CROSSREF_MAILTO)}`,
+          `https://api.crossref.org/works?query=${encodeURIComponent(query)}&rows=${Math.max(limit, 10)}&mailto=${encodeURIComponent(CROSSREF_MAILTO)}`,
         );
       } catch (err: any) {
         crossrefErr = err;
@@ -1175,8 +1196,8 @@ async function handleSearchAcademicPapers(args: any) {
       if (crossrefErr) {
         // Fallback to OpenAlex search when Crossref is unavailable or rate-limited.
         try {
-          const oa = await fetchJson(`https://api.openalex.org/works?search=${encodeURIComponent(query)}&per-page=${limit}`);
-          const papers = (oa?.results || []).slice(0, limit).map((w: any) => ({
+          const oa = await fetchJson(`https://api.openalex.org/works?search=${encodeURIComponent(query)}&per-page=${Math.max(limit, 10)}`);
+          const papers = (oa?.results || []).slice(0, Math.max(limit, 10)).map((w: any) => ({
             title: w.display_name || null,
             doi: w.doi ? String(w.doi).replace(/^https?:\/\/(dx\.)?doi\.org\//i, "") : null,
             url: w.doi || w.id || null,
@@ -1187,6 +1208,13 @@ async function handleSearchAcademicPapers(args: any) {
             authors: (w.authorships || []).slice(0, 5).map((a: any) => a.author?.display_name).filter(Boolean),
             venue: w.primary_location?.source?.display_name || null,
           }));
+          papers.sort((a: any, b: any) => {
+            const ar = rankTitle(query, a.title || "");
+            const br = rankTitle(query, b.title || "");
+            if (ar.exact && br.exact) return compareCitationHits({ ...a, _rank: ar }, { ...b, _rank: br });
+            return Number(br.exact) - Number(ar.exact);
+          });
+          papers.splice(limit);
           return {
             query,
             total_count: oa?.meta?.count ?? papers.length,
@@ -1200,7 +1228,7 @@ async function handleSearchAcademicPapers(args: any) {
           throw crossrefErr;
         }
       }
-      const papers = (data?.message?.items || []).slice(0, limit).map((w: any) => ({
+      const papers = (data?.message?.items || []).slice(0, Math.max(limit, 10)).map((w: any) => ({
         title: w.title?.[0] || null,
         doi: w.DOI || null,
         url: w.URL || (w.DOI ? `https://doi.org/${w.DOI}` : null),
@@ -1211,12 +1239,72 @@ async function handleSearchAcademicPapers(args: any) {
         authors: (w.author || []).slice(0, 5).map((a: any) => [a.given, a.family].filter(Boolean).join(" ")).filter(Boolean),
         venue: w["container-title"]?.[0] || null,
       }));
+      // When the query names a paper, compare exact titles across Crossref and OpenAlex.
+      let oaPapers: typeof papers = [];
+      let oaRankingError = false;
+      try {
+        const oa = await fetchJson(
+          `https://api.openalex.org/works?search=${encodeURIComponent(query)}&per-page=${Math.max(limit, 10)}&select=id,doi,display_name,title,publication_year,cited_by_count,is_retracted,authorships,primary_location`,
+        );
+        oaPapers = (oa?.results || []).map((w: any) => ({
+          title: w.display_name || w.title || null,
+          doi: w.doi ? String(w.doi).replace(/^https?:\/\/(dx\.)?doi\.org\//i, "") : null,
+          url: w.doi || w.id || null,
+          year: w.publication_year || null,
+          cited_by_count: w.cited_by_count ?? 0,
+          verdict: w.is_retracted || retractionTitle(w.display_name || w.title) ? "RETRACTED" : "NO_RETRACTION_FOUND",
+          is_retracted: Boolean(w.is_retracted) || retractionTitle(w.display_name || w.title),
+          authors: (w.authorships || []).slice(0, 5).map((a: any) => a.author?.display_name).filter(Boolean),
+          venue: w.primary_location?.source?.display_name || null,
+        }));
+      } catch {
+        oaRankingError = true;
+      }
+
+      const isExact = (paper: any) => Boolean(paper.title && rankTitle(query, paper.title).exact);
+      const exact: any[] = [];
+      const byDoi = new Map<string, any>();
+      for (const paper of [...papers, ...oaPapers]) {
+        if (!isExact(paper)) continue;
+        const d = paper.doi ? String(paper.doi).toLowerCase() : "";
+        const prev = d ? byDoi.get(d) : null;
+        if (prev) {
+          prev.cited_by_count = Math.max(Number(prev.cited_by_count) || 0, Number(paper.cited_by_count) || 0);
+          if (paper.is_retracted) {
+            prev.is_retracted = true;
+            prev.verdict = "RETRACTED";
+          }
+          continue;
+        }
+        const item = { ...paper };
+        exact.push(item);
+        if (d) byDoi.set(d, item);
+      }
+      const rank = { exact: true, similarity: 1 };
+      exact.sort((a, b) => compareCitationHits({ ...a, _rank: rank }, { ...b, _rank: rank }));
+      const ranked = exact.length
+        ? [...exact, ...papers.filter((paper: any) => !isExact(paper))].slice(0, limit)
+        : papers.slice(0, limit);
+      let addedOpenAlex = false;
+      const crossrefExact = papers.filter(isExact);
+      for (const x of ranked) {
+        if (!isExact(x)) continue;
+        const inCrossref = crossrefExact.some((c: any) =>
+          x.doi ? Boolean(c.doi && String(c.doi).toLowerCase() === String(x.doi).toLowerCase()) : (!c.doi && c.title === x.title));
+        if (!inCrossref) addedOpenAlex = true;
+      }
       return {
         query,
         total_count: data?.message?.["total-results"] ?? papers.length,
-        returned: papers.length,
-        papers,
-        source: "Crossref Official API (api.crossref.org)",
+        returned: ranked.length,
+        papers: ranked,
+        source: addedOpenAlex
+          ? "Crossref Official API (api.crossref.org) & OpenAlex API (api.openalex.org)"
+          : "Crossref Official API (api.crossref.org)",
+        ...(oaRankingError ? {
+          incomplete: true,
+          warning: "OpenAlex could not be checked, so these results are ranked using Crossref only.",
+        } : {}),
         free_browser_tool: "https://pandafederation.com/tools/citation-checker/",
       };
     },
