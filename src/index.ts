@@ -25,7 +25,7 @@ import {
 
 const SERVER_INFO = {
   name: "panda-public-mcp",
-  version: "0.2.6",
+  version: "0.2.7",
 };
 
 const SUPPORTED_PROTOCOL = "2025-03-26";

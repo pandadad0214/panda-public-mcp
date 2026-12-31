@@ -482,6 +482,33 @@ const SECONDARY_TYPES = new Set([
 ]);
 const PREPRINT_TYPES = new Set(["preprint"]);
 
+const PREPRINT_LIKE_TYPES = new Set(["preprint", "posted-content"]);
+
+/** A preprint or arXiv record (famous ML originals are often indexed only this way). */
+export function isPreprintLike(w: CanonicalHit): boolean {
+  const t = String(w.type || "").trim().toLowerCase();
+  const doi = String(w.doi || "").trim().toLowerCase().replace(/^https?:\/\/(?:dx\.)?doi\.org\//, "");
+  return PREPRINT_LIKE_TYPES.has(t) || doi.startsWith("10.48550/arxiv.");
+}
+
+/**
+ * A preprint counts as a canonical original when it is heavily cited in absolute
+ * terms and holds at least a quarter of the citations of the most cited
+ * same-title candidate. Weak or later preprint copies stay secondary.
+ */
+export function preprintIsCanonicalOriginal(w: CanonicalHit, peerMaxCitations: number): boolean {
+  if (!isPreprintLike(w)) return false;
+  const c = hitCitations(w);
+  return c >= 1000 && c >= 0.25 * Math.max(0, peerMaxCitations);
+}
+
+/** Publication tier for canonical ranking; an overwhelming preprint ranks with journal and conference papers. */
+export function canonicalTier(w: CanonicalHit, peerMaxCitations: number): number {
+  const t = publicationTier(w.type);
+  if (t !== 0 && preprintIsCanonicalOriginal(w, peerMaxCitations)) return 0;
+  return t;
+}
+
 /** Lower is a more canonical publication form. Unknown types sit between primary works and preprints. */
 export function publicationTier(type: unknown): number {
   const t = String(type || "").trim().toLowerCase();
@@ -553,10 +580,12 @@ function hitYear(w: CanonicalHit): number {
  * A much less cited earlier record does not beat a well cited later one.
  */
 export function compareCanonicalTitleHits(a: CanonicalHit, b: CanonicalHit, peerMaxCitations: number): number {
-  const at = publicationTier(a.type);
-  const bt = publicationTier(b.type);
+  const at = canonicalTier(a, peerMaxCitations);
+  const bt = canonicalTier(b, peerMaxCitations);
   if (at !== bt) return at - bt;
-  const threshold = Math.max(20, 0.5 * peerMaxCitations);
+  // A quarter of the most cited candidate: a later reprint can out-cite the
+  // original (a journal reissue), so half was too strict.
+  const threshold = Math.max(20, 0.25 * peerMaxCitations);
   const aEst = hitCitations(a) >= threshold ? 1 : 0;
   const bEst = hitCitations(b) >= threshold ? 1 : 0;
   if (aEst !== bEst) return bEst - aEst;
@@ -576,11 +605,14 @@ function bestExactHit<T extends CanonicalHit & { _rank?: TitleRank | null }>(hit
 /** A close title variant may compete only when it is an earlier, more cited, stronger publication than the best exact match. */
 export function variantBeatsExact(variant: CanonicalHit, exact: CanonicalHit | null): boolean {
   if (!exact) return false;
-  if (publicationTier(variant.type) > publicationTier(exact.type)) return false;
-  if (publicationTier(variant.type) >= 2 && publicationTier(exact.type) === 0) return false;
+  const peer = Math.max(hitCitations(variant), hitCitations(exact));
+  const vt = canonicalTier(variant, peer);
+  const et = canonicalTier(exact, peer);
+  if (vt > et) return false;
+  if (vt >= 2 && et === 0) return false;
   if (hitYear(variant) >= hitYear(exact)) return false;
   if (hitCitations(variant) <= hitCitations(exact)) return false;
-  const exactSecondary = publicationTier(exact.type) >= 3;
+  const exactSecondary = et >= 3;
   const muchMoreCited = hitCitations(variant) >= Math.max(1000, 5 * Math.max(hitCitations(exact), 1));
   return exactSecondary || muchMoreCited;
 }
@@ -721,7 +753,10 @@ export function citableVersionNote(original: any, citable: any): string {
  */
 export function isDominantTitleMatch(chosen: any, collisions: any[]): boolean {
   if (!chosen || !collisions.length) return false;
-  if (publicationTier(chosen.type) !== 0) return false;
+  if (publicationTier(chosen.type) !== 0) {
+    const peer = Math.max(hitCitations(chosen), ...collisions.map((c: any) => hitCitations(c)), 0);
+    if (!preprintIsCanonicalOriginal(chosen, peer)) return false;
+  }
   if (!Array.isArray(chosen.authors) || !chosen.authors.length) return false;
   const year = hitYear(chosen);
   if (year === 9999) return false;

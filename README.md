@@ -1,4 +1,4 @@
-# Panda Federation Public Remote MCP Server (v0.2.6)
+# Panda Federation Public Remote MCP Server (v0.2.7)
 
 **What it is:** A **$0 free, 100% keyless** Streamable HTTP MCP server hosted at `https://mcp.pandafederation.com/mcp` exposing **9 read-only public-data and security tools** backed by official free APIs (Crossref polite pool, OpenAlex, Grants.gov, FederalRegister.gov, Cloudflare DNS-over-HTTPS, CPSC, NHTSA, USGS Earthquakes) plus pure-JS hidden AI instruction scanning.
 
@@ -441,7 +441,7 @@ npx wrangler secret put OPENALEX_API_KEY    # your own free OpenAlex API key (ab
 
 Your endpoint is `https://<your-worker>.workers.dev/mcp`. Remove the `routes` entry in `wrangler.toml` before deploying if you do not own `mcp.pandafederation.com`.
 
-## Limits and fair use (v0.2.6)
+## Limits and fair use (v0.2.7)
 
 - **Per-client fair use:** 60 MCP requests per minute per client IP (IPv6 grouped by /64), enforced with the Cloudflare Workers rate-limiting binding plus a per-minute counter in the Cache API. Over the limit the server returns HTTP 429 with JSON error code `CLIENT_RATE_LIMITED` and `retry_after_seconds`.
 - **Polite pools:** every Crossref and OpenAlex request sends `mailto` and an identifying `User-Agent`. Crossref polite pool: DOI lookups 10 req/s (concurrency 3), list queries 3 req/s (concurrency 3). OpenAlex keyless: about $0.10/day per network and 10 req/s; a free key: about $1/day and 30 req/s.
@@ -449,6 +449,12 @@ Your endpoint is `https://<your-worker>.workers.dev/mcp`. Remove the `routes` en
 - **De-duplication:** identical upstream requests already in flight share one call.
 - **Back-off:** upstream rate-limit headers and 429 responses put that host in a short back-off instead of retrying immediately.
 - **Fallbacks:** when Crossref is rate-limited, DOI lookups in `check_citation` and `search_academic_papers` fall back to OpenAlex; title-only checks use Crossref when OpenAlex is limited. A DOI Crossref reports missing returns `NOT_FOUND`.
+
+## v0.2.7 changes
+
+- Title-only searches rank the canonical original ahead of later works that reuse its title. A later reprint by the same authors no longer wins just because it has more citations: an earlier candidate counts as established when it has at least a quarter of the citations of the most cited same-title candidate (previously half). For example, "Generative Adversarial Networks" returns the 2014 original (10.48550/arxiv.1406.2661), not the 2020 Communications of the ACM version.
+- A heavily cited preprint or arXiv record (at least 1,000 citations and at least a quarter of the most cited same-title candidate) is treated as a canonical original, so "Auto-Encoding Variational Bayes" returns Kingma and Welling (2013, 10.48550/arxiv.1312.6114) ahead of a later 2024 article, and stays safe to cite. Weak or later preprint copies stay secondary.
+- Later same-title works are still listed with a note.
 
 ## v0.2.6 changes
 
