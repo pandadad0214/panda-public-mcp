@@ -1,5 +1,5 @@
 import { concernNotices, finalizeCitation, retractionTitle } from "./verdict.ts";
-import { compareTitles, compareTitleRanks, compareCitationHits, shareCitationCounts, detectCrossrefRetraction, parseRetryAfter, rankTitle, sortTitleSearchHits, findTitleCollisions, prefixVariantTitle, type TitleRank } from "./citation.ts";
+import { compareTitles, compareTitleRanks, compareCitationHits, shareCitationCounts, detectCrossrefRetraction, parseRetryAfter, rankTitle, sortTitleSearchHits, findTitleCollisions, prefixVariantTitle, findCitableVersion, originalPublication, citableVersionNote, isDominantTitleMatch, publicationTier, type TitleRank } from "./citation.ts";
 import { scanHiddenAiContent } from "./hidden.ts";
 import { assessRecallApplicability, engineProfileFromVpic } from "./vin.ts";
 import {
@@ -25,7 +25,7 @@ import {
 
 const SERVER_INFO = {
   name: "panda-public-mcp",
-  version: "0.2.5",
+  version: "0.2.6",
 };
 
 const SUPPORTED_PROTOCOL = "2025-03-26";
@@ -979,7 +979,7 @@ async function handleCheckCitation(args: any) {
           try {
             if (oaRes.status !== "fulfilled") { citedLookupFailed = false; } else {
             const cited = await fetchJson(
-              `https://api.openalex.org/works?search=${encodeURIComponent(rawTitle)}&sort=cited_by_count:desc&per-page=100&select=id,doi,display_name,title,publication_year,cited_by_count,is_retracted,authorships,primary_location,type,type&mailto=${encodeURIComponent(CROSSREF_MAILTO)}`,
+              `https://api.openalex.org/works?search=${encodeURIComponent(rawTitle)}&sort=cited_by_count:desc&per-page=100&select=id,doi,display_name,title,publication_year,cited_by_count,is_retracted,authorships,primary_location,type&mailto=${encodeURIComponent(CROSSREF_MAILTO)}`,
             );
             const seen = new Set(
               oaHits.map((h) => (h.doi ? "doi:" + String(h.doi).toLowerCase() : "oa:" + String(h.openalex_id || ""))),
@@ -1065,7 +1065,13 @@ async function handleCheckCitation(args: any) {
             best = { source: "openalex", hit: bestOa };
           }
 
+          let originalNoDoi: any = null;
           if (best && best.hit.title) {
+            const citable = findCitableVersion(best.hit, [...crHits, ...oaHits]);
+            if (citable) {
+              originalNoDoi = best.hit;
+              best = { source: crHits.includes(citable) ? "crossref" : "openalex", hit: citable };
+            }
             const tc = compareTitles(rawTitle, best.hit.title);
             out.title_check = tc;
             const normBestDoi = best.hit.doi ? String(best.hit.doi).toLowerCase() : null;
@@ -1075,7 +1081,9 @@ async function handleCheckCitation(args: any) {
               best.hit.retracted ||
               best.hit.is_retracted ||
               oaMatchingDoi?.is_retracted ||
-              crMatchingDoi?.retracted,
+              crMatchingDoi?.retracted ||
+              originalNoDoi?.retracted ||
+              originalNoDoi?.is_retracted,
             );
             out.best_match = {
               source: best.source,
@@ -1107,6 +1115,13 @@ async function handleCheckCitation(args: any) {
               const collisions = findTitleCollisions(rawTitle, best.hit, [...crHits, ...oaHits]);
               if (collisions.length) {
                 out.title_collision = true;
+                const dominanceBase = originalNoDoi
+                  ? { ...originalNoDoi, _rankCitations: Math.max(Number(originalNoDoi._rankCitations ?? originalNoDoi.cited_by_count) || 0, Number(best.hit._rankCitations ?? best.hit.cited_by_count) || 0) }
+                  : best.hit;
+                const dominant = !originalNoDoi
+                  ? isDominantTitleMatch(best.hit, collisions)
+                  : isDominantTitleMatch(dominanceBase, collisions) && publicationTier(best.hit.type) === 0;
+                out.title_collision_resolved = dominant && !(out as any)._citedLookupFailed;
                 out.same_title_works = collisions.slice(0, 5).map((h: any) => ({
                   doi: h.doi || null,
                   title: h.title || null,
@@ -1115,8 +1130,20 @@ async function handleCheckCitation(args: any) {
                   authors: h.authors || [],
                   cited_by_count: h._rankCitations ?? h.cited_by_count ?? 0,
                 }));
-                const note = "Other works share this title. Confirm the author and year before citing.";
-                out.warning = out.warning ? out.warning + " " + note : note;
+                if (out.title_collision_resolved) {
+                  out.collision_note = "Other later works share this title, but this result is the earliest and by far the most cited.";
+                } else {
+                  const note = "Other works share this title. Confirm the author and year before citing.";
+                  out.collision_note = note;
+                  out.warning = out.warning ? out.warning + " " + note : note;
+                }
+              }
+            }
+            if (originalNoDoi) {
+              out.best_match.original_publication = originalPublication(originalNoDoi);
+              out.version_note = citableVersionNote(originalNoDoi, best.hit);
+              if (originalNoDoi.expression_of_concern?.length && !out.best_match.expression_of_concern?.length) {
+                out.best_match.expression_of_concern = originalNoDoi.expression_of_concern;
               }
             }
             if (best.hit.type) out.best_match.type = best.hit.type;
@@ -1347,7 +1374,7 @@ async function handleSearchAcademicPapers(args: any) {
 
       try {
         const cited = await fetchJson(
-          `https://api.openalex.org/works?search=${encodeURIComponent(query)}&sort=cited_by_count:desc&per-page=100&select=id,doi,display_name,title,publication_year,cited_by_count,is_retracted,authorships,primary_location,type,type`,
+          `https://api.openalex.org/works?search=${encodeURIComponent(query)}&sort=cited_by_count:desc&per-page=100&select=id,doi,display_name,title,publication_year,cited_by_count,is_retracted,authorships,primary_location,type`,
         );
         const seen = new Set(oaPapers.map((paper: any) => paper.doi ? "doi:" + String(paper.doi).toLowerCase() : "oa:" + String(paper.openalex_id || "")));
         for (const w of cited?.results || []) {
@@ -1401,6 +1428,23 @@ async function handleSearchAcademicPapers(args: any) {
       shareCitationCounts(exact);
       const ordered = sortTitleSearchHits(query, exact);
       const chosen = ordered.filter((item: any) => item._titleCandidate);
+      if (chosen.length) {
+        const citable = findCitableVersion(chosen[0], chosen);
+        if (citable) {
+          const original = chosen[0];
+          const promoted: any = {
+            ...citable,
+            original_publication: originalPublication(original),
+            version_note: citableVersionNote(original, citable),
+          };
+          if (original.is_retracted) {
+            promoted.is_retracted = true;
+            promoted.verdict = "RETRACTED";
+          }
+          chosen.splice(chosen.indexOf(citable), 1);
+          chosen.unshift(promoted);
+        }
+      }
       const ranked = chosen.length
         ? [...chosen, ...papers.filter((paper: any) => !chosen.includes(paper) && !isExact(paper))].slice(0, limit)
         : papers.slice(0, limit);

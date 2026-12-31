@@ -664,3 +664,74 @@ export function sortTitleSearchHits<T extends CanonicalHit & { _rank?: TitleRank
     return compareTitleRanks(a._rank, b._rank);
   });
 }
+
+/** Record a DOI-less canonical work's later, DOI-bearing version by the same first author. */
+export function findCitableVersion<T extends CanonicalHit>(chosen: T | null | undefined, hits: T[]): T | null {
+  if (!chosen || chosen.doi || !chosen.title || !chosen._titleCandidate) return null;
+  const firstFamily = (w: CanonicalHit): string => {
+    const a = Array.isArray(w.authors) && w.authors.length ? w.authors[0] : "";
+    const parts = normalizeTitle(String(a || "")).split(" ").filter(Boolean);
+    return parts.length ? parts[parts.length - 1] : "";
+  };
+  const first = firstFamily(chosen);
+  if (!first) return null;
+  const A = authorFamilies(chosen.authors);
+  const same = hits.filter((h) => {
+    if (!h || h === chosen || !h.doi || !h.title || !h._titleCandidate) return false;
+    if (normalizeTitle(h.title) !== normalizeTitle(String(chosen.title))) return false;
+    if (firstFamily(h) !== first) return false;
+    const B = authorFamilies(h.authors);
+    let overlap = 0;
+    for (const x of A) if (B.has(x)) overlap++;
+    if (overlap * 2 < Math.min(A.size, B.size)) return false;
+    const cy = hitYear(chosen);
+    const hy = hitYear(h);
+    if (cy === 9999 || hy === 9999 || hy < cy) return false;
+    return true;
+  });
+  same.sort((a, b) => {
+    const t = publicationTier(a.type) - publicationTier(b.type);
+    if (t !== 0) return t;
+    return hitCitations(b) - hitCitations(a);
+  });
+  return same[0] || null;
+}
+
+export function originalPublication(w: any): any {
+  return {
+    title: w.title || null,
+    year: w.year || null,
+    doi: w.doi || null,
+    ...(w.openalex_id ? { openalex_id: w.openalex_id } : {}),
+    venue: w.venue || null,
+    cited_by_count: hitCitations(w),
+  };
+}
+
+export function citableVersionNote(original: any, citable: any): string {
+  const when = original?.year ? `first published in ${original.year}` : "originally published";
+  return `This work was ${when} in a record without a DOI. The citable result is the ${citable.year || "later"} version by the same authors, DOI ${citable.doi}.`;
+}
+
+/**
+ * A collision is harmless only when the chosen record is the earliest work,
+ * a primary publication (journal article or proceedings), and has at least ten
+ * times as many citations as the other same-title works combined. One order of
+ * magnitude is a clear gap; closer citation counts remain ambiguous.
+ */
+export function isDominantTitleMatch(chosen: any, collisions: any[]): boolean {
+  if (!chosen || !collisions.length) return false;
+  if (publicationTier(chosen.type) !== 0) return false;
+  if (!Array.isArray(chosen.authors) || !chosen.authors.length) return false;
+  const year = hitYear(chosen);
+  if (year === 9999) return false;
+  const top = hitCitations(chosen);
+  if (top < 100) return false;
+  let otherCitations = 0;
+  for (const c of collisions) {
+    const y = hitYear(c);
+    if (y === 9999 || y <= year) return false;
+    otherCitations += Math.max(0, hitCitations(c));
+  }
+  return top >= 10 * Math.max(1, otherCitations);
+}

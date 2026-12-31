@@ -1,4 +1,4 @@
-# Panda Federation Public Remote MCP Server (v0.2.5)
+# Panda Federation Public Remote MCP Server (v0.2.6)
 
 **What it is:** A **$0 free, 100% keyless** Streamable HTTP MCP server hosted at `https://mcp.pandafederation.com/mcp` exposing **9 read-only public-data and security tools** backed by official free APIs (Crossref polite pool, OpenAlex, Grants.gov, FederalRegister.gov, Cloudflare DNS-over-HTTPS, CPSC, NHTSA, USGS Earthquakes) plus pure-JS hidden AI instruction scanning.
 
@@ -441,7 +441,7 @@ npx wrangler secret put OPENALEX_API_KEY    # your own free OpenAlex API key (ab
 
 Your endpoint is `https://<your-worker>.workers.dev/mcp`. Remove the `routes` entry in `wrangler.toml` before deploying if you do not own `mcp.pandafederation.com`.
 
-## Limits and fair use (v0.2.5)
+## Limits and fair use (v0.2.6)
 
 - **Per-client fair use:** 60 MCP requests per minute per client IP (IPv6 grouped by /64), enforced with the Cloudflare Workers rate-limiting binding plus a per-minute counter in the Cache API. Over the limit the server returns HTTP 429 with JSON error code `CLIENT_RATE_LIMITED` and `retry_after_seconds`.
 - **Polite pools:** every Crossref and OpenAlex request sends `mailto` and an identifying `User-Agent`. Crossref polite pool: DOI lookups 10 req/s (concurrency 3), list queries 3 req/s (concurrency 3). OpenAlex keyless: about $0.10/day per network and 10 req/s; a free key: about $1/day and 30 req/s.
@@ -449,6 +449,11 @@ Your endpoint is `https://<your-worker>.workers.dev/mcp`. Remove the `routes` en
 - **De-duplication:** identical upstream requests already in flight share one call.
 - **Back-off:** upstream rate-limit headers and 429 responses put that host in a short back-off instead of retrying immediately.
 - **Fallbacks:** when Crossref is rate-limited, DOI lookups in `check_citation` and `search_academic_papers` fall back to OpenAlex; title-only checks use Crossref when OpenAlex is limited. A DOI Crossref reports missing returns `NOT_FOUND`.
+
+## v0.2.6 changes
+
+- A title collision no longer makes a result unsafe when the chosen record is the earliest work, is a journal article or proceedings paper, and has at least 100 citations and at least ten times the combined citations of the other same-title works. The other works are still listed, with a collision note.
+- When the canonical record has no DOI, title searches return the best DOI-bearing version with the same title and first author, and note the original publication year.
 
 ## v0.2.5 changes
 
