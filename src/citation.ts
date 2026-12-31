@@ -232,7 +232,7 @@ export interface TitleComparison {
   official_title: string;
   reason: string;
   /** exact = identical after normalization; main_title = supplied title is the official main title before a subtitle separator */
-  match_type: "exact" | "main_title" | "stopword_variant" | "none";
+  match_type: "exact" | "main_title" | "stopword_variant" | "close_variant" | "none";
   extra_tokens: string[];
   missing_tokens: string[];
   substituted_tokens: string[];
@@ -473,4 +473,194 @@ export function compareCitationHits(
   const by = Number(b.year) || Infinity;
   if (ay !== by) return ay < by ? -1 : 1;
   return 0;
+}
+
+const SECONDARY_TYPES = new Set([
+  "book-chapter", "book-section", "book-part", "book", "posted-content", "dataset",
+  "peer-review", "component", "other", "paratext", "reference-entry", "report",
+  "dissertation", "grant", "database", "supplementary-materials",
+]);
+const PREPRINT_TYPES = new Set(["preprint"]);
+
+/** Lower is a more canonical publication form. Unknown types sit between primary works and preprints. */
+export function publicationTier(type: unknown): number {
+  const t = String(type || "").trim().toLowerCase();
+  if (!t) return 1;
+  if (SECONDARY_TYPES.has(t)) return 3;
+  if (PREPRINT_TYPES.has(t)) return 2;
+  return 0;
+}
+
+/**
+ * Same word count and order, with exactly one word replaced by a longer or shorter
+ * form that shares its start (for example "nets" and "networks").
+ */
+
+function stemPlural(word: string): string {
+  return word.length >= 4 && word.endsWith("s") && !word.endsWith("ss") ? word.slice(0, -1) : word;
+}
+
+/** One word is a longer form of the other, including plural forms such as nets/networks. */
+function closeWordForms(a: string, b: string): boolean {
+  if (!a || !b || a === b) return false;
+  const pairs = [[a, b], [stemPlural(a), stemPlural(b)]];
+  for (const [x, y] of pairs) {
+    const shorter = x.length <= y.length ? x : y;
+    const longer = x.length <= y.length ? y : x;
+    if (shorter.length < 3) continue;
+    if (longer.startsWith(shorter) && longer.length - shorter.length >= 2) return true;
+  }
+  return false;
+}
+
+export function prefixVariantTitle(query: string, candidate: string): boolean {
+  const tq = tokensOf(normalizeTitle(query));
+  const tc = tokensOf(normalizeTitle(candidate));
+  if (tq.length < 2 || tq.length !== tc.length) return false;
+  let diffs = 0;
+  for (let i = 0; i < tq.length; i++) {
+    if (tq[i] === tc[i]) continue;
+    diffs++;
+    if (diffs > 1) return false;
+    if (!closeWordForms(tq[i], tc[i])) return false;
+  }
+  return diffs === 1;
+}
+
+export interface CanonicalHit {
+  doi?: string | null;
+  title?: string | null;
+  year?: number | null;
+  type?: string | null;
+  cited_by_count?: number | null;
+  _rankCitations?: number;
+  authors?: string[] | null;
+  _titleCandidate?: boolean;
+}
+
+function hitCitations(w: CanonicalHit): number {
+  return w._rankCitations ?? citationCount(w.cited_by_count);
+}
+
+function hitYear(w: CanonicalHit): number {
+  const y = Number(w.year);
+  return Number.isFinite(y) && y > 0 ? y : 9999;
+}
+
+/**
+ * Among exact-title records and accepted close variants, prefer a primary
+ * publication form, then an established earlier year, then more citations.
+ * A much less cited earlier record does not beat a well cited later one.
+ */
+export function compareCanonicalTitleHits(a: CanonicalHit, b: CanonicalHit, peerMaxCitations: number): number {
+  const at = publicationTier(a.type);
+  const bt = publicationTier(b.type);
+  if (at !== bt) return at - bt;
+  const threshold = Math.max(20, 0.5 * peerMaxCitations);
+  const aEst = hitCitations(a) >= threshold ? 1 : 0;
+  const bEst = hitCitations(b) >= threshold ? 1 : 0;
+  if (aEst !== bEst) return bEst - aEst;
+  if (aEst && bEst && hitYear(a) !== hitYear(b)) return hitYear(a) - hitYear(b);
+  if (hitCitations(a) !== hitCitations(b)) return hitCitations(b) - hitCitations(a);
+  if (hitYear(a) !== hitYear(b)) return hitYear(a) - hitYear(b);
+  return 0;
+}
+
+function bestExactHit<T extends CanonicalHit & { _rank?: TitleRank | null }>(hits: T[]): T | null {
+  const exact = hits.filter((h) => h._rank?.exact);
+  if (!exact.length) return null;
+  const maxC = Math.max(...exact.map(hitCitations), 0);
+  return [...exact].sort((a, b) => compareCanonicalTitleHits(a, b, maxC))[0];
+}
+
+/** A close title variant may compete only when it is an earlier, more cited, stronger publication than the best exact match. */
+export function variantBeatsExact(variant: CanonicalHit, exact: CanonicalHit | null): boolean {
+  if (!exact) return false;
+  if (publicationTier(variant.type) > publicationTier(exact.type)) return false;
+  if (publicationTier(variant.type) >= 2 && publicationTier(exact.type) === 0) return false;
+  if (hitYear(variant) >= hitYear(exact)) return false;
+  if (hitCitations(variant) <= hitCitations(exact)) return false;
+  const exactSecondary = publicationTier(exact.type) >= 3;
+  const muchMoreCited = hitCitations(variant) >= Math.max(1000, 5 * Math.max(hitCitations(exact), 1));
+  return exactSecondary || muchMoreCited;
+}
+
+export function markTitleCandidates<T extends CanonicalHit & { _rank?: TitleRank | null }>(query: string, hits: T[]): void {
+  const bestExact = bestExactHit(hits);
+  for (const h of hits) {
+    const exact = Boolean(h._rank?.exact);
+    const variant = !exact && Boolean(h.title) && prefixVariantTitle(query, String(h.title));
+    h._titleCandidate = exact || (variant && variantBeatsExact(h, bestExact));
+  }
+}
+
+export function compareTitleSearchHits<T extends CanonicalHit & { _rank?: TitleRank | null }>(a: T, b: T): number {
+  const ac = a._titleCandidate ? 1 : 0;
+  const bc = b._titleCandidate ? 1 : 0;
+  if (ac !== bc) return bc - ac;
+  if (ac && bc) {
+    const maxC = Math.max(hitCitations(a), hitCitations(b));
+    return compareCanonicalTitleHits(a, b, maxC);
+  }
+  return compareTitleRanks(a._rank, b._rank);
+}
+
+function authorFamilies(authors: unknown): Set<string> {
+  const out = new Set<string>();
+  if (!Array.isArray(authors)) return out;
+  for (const raw of authors) {
+    const parts = normalizeTitle(String(raw || "")).split(" ").filter(Boolean);
+    if (parts.length) out.add(parts[parts.length - 1]);
+  }
+  return out;
+}
+
+export function authorsLookDifferent(a: unknown, b: unknown): boolean {
+  const A = authorFamilies(a);
+  const B = authorFamilies(b);
+  if (!A.size || !B.size) return false;
+  for (const x of A) if (B.has(x)) return false;
+  return true;
+}
+
+function workKey(w: CanonicalHit & { openalex_id?: string | null }): string {
+  const d = w.doi ? String(w.doi).trim().toLowerCase() : "";
+  if (d) return "doi:" + d;
+  if (w.openalex_id) return "oa:" + String(w.openalex_id).toLowerCase();
+  return "title:" + normalizeTitle(String(w.title || "")) + "|" + String(w.year || "");
+}
+
+/** Same normalized title as the query, but a different author list from the chosen record. */
+export function findTitleCollisions<T extends CanonicalHit & { openalex_id?: string | null; _rank?: TitleRank | null }>(
+  query: string,
+  chosen: T,
+  hits: T[],
+): T[] {
+  const q = normalizeTitle(query);
+  if (!q) return [];
+  const chosenKey = workKey(chosen);
+  const seen = new Set<string>([chosenKey]);
+  const out: T[] = [];
+  for (const h of hits) {
+    if (!h.title || normalizeTitle(h.title) !== q) continue;
+    const key = workKey(h);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (authorsLookDifferent(chosen.authors, h.authors)) out.push(h);
+  }
+  return out;
+}
+
+/** Sort title-search hits: exact titles and accepted close variants first, then canonical order. */
+export function sortTitleSearchHits<T extends CanonicalHit & { _rank?: TitleRank | null }>(query: string, hits: T[]): T[] {
+  markTitleCandidates(query, hits);
+  const candidates = hits.filter((h) => h._titleCandidate);
+  const peerMax = Math.max(0, ...candidates.map(hitCitations));
+  return [...hits].sort((a, b) => {
+    const ac = a._titleCandidate ? 1 : 0;
+    const bc = b._titleCandidate ? 1 : 0;
+    if (ac !== bc) return bc - ac;
+    if (ac && bc) return compareCanonicalTitleHits(a, b, peerMax);
+    return compareTitleRanks(a._rank, b._rank);
+  });
 }

@@ -1,5 +1,5 @@
 import { concernNotices, finalizeCitation, retractionTitle } from "./verdict.ts";
-import { compareTitles, compareTitleRanks, compareCitationHits, shareCitationCounts, detectCrossrefRetraction, parseRetryAfter, rankTitle, type TitleRank } from "./citation.ts";
+import { compareTitles, compareTitleRanks, compareCitationHits, shareCitationCounts, detectCrossrefRetraction, parseRetryAfter, rankTitle, sortTitleSearchHits, findTitleCollisions, prefixVariantTitle, type TitleRank } from "./citation.ts";
 import { scanHiddenAiContent } from "./hidden.ts";
 import { assessRecallApplicability, engineProfileFromVpic } from "./vin.ts";
 import {
@@ -25,7 +25,7 @@ import {
 
 const SERVER_INFO = {
   name: "panda-public-mcp",
-  version: "0.2.4",
+  version: "0.2.5",
 };
 
 const SUPPORTED_PROTOCOL = "2025-03-26";
@@ -858,8 +858,8 @@ async function handleCheckCitation(args: any) {
       if (!rawDoi || !crFound) {
         const q = rawTitle || rawDoi;
         const crUrl = rawTitle
-          ? `https://api.crossref.org/works?query.title=${encodeURIComponent(q)}&rows=10&select=DOI,title,author,issued,container-title,URL,updated-by,update-to,relation,is-referenced-by-count&mailto=${encodeURIComponent(CROSSREF_MAILTO)}`
-          : `https://api.crossref.org/works?query=${encodeURIComponent(q)}&rows=10&select=DOI,title,author,issued,container-title,URL,updated-by,update-to,relation,is-referenced-by-count&mailto=${encodeURIComponent(CROSSREF_MAILTO)}`;
+          ? `https://api.crossref.org/works?query.title=${encodeURIComponent(q)}&rows=10&select=DOI,title,author,issued,container-title,URL,type,updated-by,update-to,relation,is-referenced-by-count&mailto=${encodeURIComponent(CROSSREF_MAILTO)}`
+          : `https://api.crossref.org/works?query=${encodeURIComponent(q)}&rows=10&select=DOI,title,author,issued,container-title,URL,type,updated-by,update-to,relation,is-referenced-by-count&mailto=${encodeURIComponent(CROSSREF_MAILTO)}`;
         const oaUrl = `https://api.openalex.org/works?search=${encodeURIComponent(q)}&per-page=10&mailto=${encodeURIComponent(CROSSREF_MAILTO)}`;
 
         let [crRes, oaRes] = await Promise.allSettled([
@@ -894,6 +894,7 @@ async function handleCheckCitation(args: any) {
               year: w.issued?.["date-parts"]?.[0]?.[0] || null,
               venue: w["container-title"]?.[0] || null,
               cited_by_count: w["is-referenced-by-count"] ?? 0,
+              type: w.type || null,
               retracted: retr.retracted,
               is_retraction_notice: retr.is_retraction_notice,
               retraction_notices: retr.notices,
@@ -944,6 +945,8 @@ async function handleCheckCitation(args: any) {
               year: w.publication_year || null,
               is_retracted: Boolean(w.is_retracted),
               cited_by_count: w.cited_by_count ?? 0,
+              type: w.type || null,
+              openalex_id: w.id || null,
               authors: (w.authorships || []).slice(0, 5).map((a: any) => a.author?.display_name).filter(Boolean),
               title_similarity: tc ? tc.similarity : null,
               title_match: tc ? tc.match : null,
@@ -970,15 +973,54 @@ async function handleCheckCitation(args: any) {
         }
 
         // Compare exact titles across both sources before truncating the Crossref list.
+        // Also pull highly cited OpenAlex hits, which can hold an original whose indexed title is a close variant.
+        let citedLookupFailed = false;
         if (rawTitle) {
+          try {
+            if (oaRes.status !== "fulfilled") { citedLookupFailed = false; } else {
+            const cited = await fetchJson(
+              `https://api.openalex.org/works?search=${encodeURIComponent(rawTitle)}&sort=cited_by_count:desc&per-page=100&select=id,doi,display_name,title,publication_year,cited_by_count,is_retracted,authorships,primary_location,type,type&mailto=${encodeURIComponent(CROSSREF_MAILTO)}`,
+            );
+            const seen = new Set(
+              oaHits.map((h) => (h.doi ? "doi:" + String(h.doi).toLowerCase() : "oa:" + String(h.openalex_id || ""))),
+            );
+            for (const w of cited?.results || []) {
+              const title = w.display_name || w.title || null;
+              if (!title) continue;
+              const rank = rankTitle(rawTitle, title);
+              if (!rank.exact && !prefixVariantTitle(rawTitle, title)) continue;
+              const doi = w.doi ? String(w.doi).replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, "") : null;
+              const key = doi ? "doi:" + doi.toLowerCase() : "oa:" + String(w.id || "");
+              if (seen.has(key)) continue;
+              seen.add(key);
+              const tc = compareTitles(rawTitle, title);
+              oaHits.push({
+                title,
+                doi,
+                year: w.publication_year || null,
+                type: w.type || null,
+                openalex_id: w.id || null,
+                is_retracted: Boolean(w.is_retracted),
+                cited_by_count: w.cited_by_count ?? 0,
+                authors: (w.authorships || []).slice(0, 5).map((a: any) => a.author?.display_name).filter(Boolean),
+                title_similarity: tc.similarity,
+                title_match: tc.match,
+                venue: w.primary_location?.source?.display_name || null,
+                _rank: rank,
+              });
+            }
+            }
+          } catch {
+            citedLookupFailed = true;
+          }
           shareCitationCounts([...crHits, ...oaHits]);
-          const sortHits = (a: any, b: any) => {
-            const c = compareCitationHits(a, b);
-            if (c !== 0) return c;
-            return Number(Boolean(a.is_retraction_notice)) - Number(Boolean(b.is_retraction_notice));
-          };
-          crHits.sort(sortHits);
-          oaHits.sort(sortHits);
+          const combined = sortTitleSearchHits(rawTitle, [...crHits, ...oaHits]);
+          const crSet = new Set(crHits);
+          const oaSet = new Set(oaHits);
+          crHits = combined.filter((h) => crSet.has(h));
+          oaHits = combined.filter((h) => oaSet.has(h));
+          (out as any)._citedLookupFailed = citedLookupFailed;
+          (out as any)._combinedTitleHits = combined;
           if (crRes.status === "fulfilled" && out.sources.crossref) {
             out.sources.crossref.top_matches = crHits.slice(0, 3);
           }
@@ -1011,7 +1053,11 @@ async function handleCheckCitation(args: any) {
           const bestCr = crHits[0] || null;
           const bestOa = oaHits[0] || null;
           let best: { source: string; hit: any } | null = null;
-          if (bestCr && bestOa) {
+          const combinedBest = ((out as any)._combinedTitleHits || [])[0] || null;
+          if (combinedBest) {
+            const fromCr = crHits.includes(combinedBest);
+            best = { source: fromCr ? "crossref" : "openalex", hit: combinedBest };
+          } else if (bestCr && bestOa) {
             best = compareCitationHits(bestOa, bestCr) < 0 ? { source: "openalex", hit: bestOa } : { source: "crossref", hit: bestCr };
           } else if (bestCr) {
             best = { source: "crossref", hit: bestCr };
@@ -1042,11 +1088,43 @@ async function handleCheckCitation(args: any) {
               ...(best.hit.retraction_notices?.length ? { retraction_notices: best.hit.retraction_notices } : {}),
               title_similarity: tc.similarity,
             };
-            if (tc.match) {
+            const acceptedVariant = Boolean(best.hit._titleCandidate) && !tc.match && prefixVariantTitle(rawTitle, best.hit.title);
+            if (acceptedVariant) {
+              out.title_check = {
+                ...tc,
+                match: true,
+                match_type: "close_variant",
+                reason: `Indexed title ("${best.hit.title}") is a close variant of the supplied title ("${rawTitle}") and is the canonical record.`,
+              };
+            }
+            if (tc.match || acceptedVariant) {
               out.verdict = retracted ? "RETRACTED" : "MATCH_FOUND";
             } else {
               out.verdict = "NO_STRONG_MATCH";
               out.warning = `No paper closely matched the supplied title ("${rawTitle}"). Closest candidate had similarity ${tc.similarity}.`;
+            }
+            if (tc.match || acceptedVariant) {
+              const collisions = findTitleCollisions(rawTitle, best.hit, [...crHits, ...oaHits]);
+              if (collisions.length) {
+                out.title_collision = true;
+                out.same_title_works = collisions.slice(0, 5).map((h: any) => ({
+                  doi: h.doi || null,
+                  title: h.title || null,
+                  year: h.year || null,
+                  type: h.type || null,
+                  authors: h.authors || [],
+                  cited_by_count: h._rankCitations ?? h.cited_by_count ?? 0,
+                }));
+                const note = "Other works share this title. Confirm the author and year before citing.";
+                out.warning = out.warning ? out.warning + " " + note : note;
+              }
+            }
+            if (best.hit.type) out.best_match.type = best.hit.type;
+            if (!best.hit.doi && best.hit.openalex_id) out.best_match.openalex_id = best.hit.openalex_id;
+            if ((out as any)._citedLookupFailed) {
+              out.incomplete = true;
+              const note = "A cited-by lookup could not be checked, so a canonical earlier record may be missing.";
+              out.warning = out.warning ? out.warning + " " + note : note;
             }
           } else {
             out.verdict = "NOT_FOUND";
@@ -1059,6 +1137,7 @@ async function handleCheckCitation(args: any) {
           if (h && typeof h === "object") {
             delete h._rank;
             delete h._rankCitations;
+            delete h._titleCandidate;
             delete h.cited_by_count_note;
           }
         }
@@ -1085,6 +1164,8 @@ async function handleCheckCitation(args: any) {
         out.verdict = "CHECK";
         out.warning = "One source could not be checked, so this result does not prove the paper does not exist.";
       }
+      delete (out as any)._citedLookupFailed;
+      delete (out as any)._combinedTitleHits;
       out.free_browser_tool = "https://pandafederation.com/tools/citation-checker/";
       return finalizeCitation(out);
     },
@@ -1234,6 +1315,7 @@ async function handleSearchAcademicPapers(args: any) {
         url: w.URL || (w.DOI ? `https://doi.org/${w.DOI}` : null),
         year: w.issued?.["date-parts"]?.[0]?.[0] || null,
         cited_by_count: w["is-referenced-by-count"] ?? 0,
+        type: w.type || null,
         verdict: detectCrossrefRetraction(w).retracted ? "RETRACTED" : concernNotices(w).length ? "EXPRESSION_OF_CONCERN" : "NO_RETRACTION_FOUND",
         is_retracted: detectCrossrefRetraction(w).retracted,
         authors: (w.author || []).slice(0, 5).map((a: any) => [a.given, a.family].filter(Boolean).join(" ")).filter(Boolean),
@@ -1244,7 +1326,7 @@ async function handleSearchAcademicPapers(args: any) {
       let oaRankingError = false;
       try {
         const oa = await fetchJson(
-          `https://api.openalex.org/works?search=${encodeURIComponent(query)}&per-page=${Math.max(limit, 10)}&select=id,doi,display_name,title,publication_year,cited_by_count,is_retracted,authorships,primary_location`,
+          `https://api.openalex.org/works?search=${encodeURIComponent(query)}&per-page=${Math.max(limit, 10)}&select=id,doi,display_name,title,publication_year,cited_by_count,is_retracted,authorships,primary_location,type`,
         );
         oaPapers = (oa?.results || []).map((w: any) => ({
           title: w.display_name || w.title || null,
@@ -1252,6 +1334,8 @@ async function handleSearchAcademicPapers(args: any) {
           url: w.doi || w.id || null,
           year: w.publication_year || null,
           cited_by_count: w.cited_by_count ?? 0,
+          type: w.type || null,
+          openalex_id: w.id || null,
           verdict: w.is_retracted || retractionTitle(w.display_name || w.title) ? "RETRACTED" : "NO_RETRACTION_FOUND",
           is_retracted: Boolean(w.is_retracted) || retractionTitle(w.display_name || w.title),
           authors: (w.authorships || []).slice(0, 5).map((a: any) => a.author?.display_name).filter(Boolean),
@@ -1261,11 +1345,44 @@ async function handleSearchAcademicPapers(args: any) {
         oaRankingError = true;
       }
 
+      try {
+        const cited = await fetchJson(
+          `https://api.openalex.org/works?search=${encodeURIComponent(query)}&sort=cited_by_count:desc&per-page=100&select=id,doi,display_name,title,publication_year,cited_by_count,is_retracted,authorships,primary_location,type,type`,
+        );
+        const seen = new Set(oaPapers.map((paper: any) => paper.doi ? "doi:" + String(paper.doi).toLowerCase() : "oa:" + String(paper.openalex_id || "")));
+        for (const w of cited?.results || []) {
+          const title = w.display_name || w.title || null;
+          if (!title) continue;
+          const rank = rankTitle(query, title);
+          if (!rank.exact && !prefixVariantTitle(query, title)) continue;
+          const doi = w.doi ? String(w.doi).replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, "") : null;
+          const key = doi ? "doi:" + doi.toLowerCase() : "oa:" + String(w.id || "");
+          if (seen.has(key)) continue;
+          seen.add(key);
+          oaPapers.push({
+            title,
+            doi,
+            url: w.doi || w.id || null,
+            year: w.publication_year || null,
+            type: w.type || null,
+            openalex_id: w.id || null,
+            cited_by_count: w.cited_by_count ?? 0,
+            verdict: w.is_retracted || retractionTitle(title) ? "RETRACTED" : "NO_RETRACTION_FOUND",
+            is_retracted: Boolean(w.is_retracted) || retractionTitle(title),
+            authors: (w.authorships || []).slice(0, 5).map((a: any) => a.author?.display_name).filter(Boolean),
+            venue: w.primary_location?.source?.display_name || null,
+          });
+        }
+      } catch {
+        oaRankingError = true;
+      }
+
       const isExact = (paper: any) => Boolean(paper.title && rankTitle(query, paper.title).exact);
+      const isCandidateTitle = (paper: any) => Boolean(paper.title && (rankTitle(query, paper.title).exact || prefixVariantTitle(query, paper.title)));
       const exact: any[] = [];
       const byDoi = new Map<string, any>();
       for (const paper of [...papers, ...oaPapers]) {
-        if (!isExact(paper)) continue;
+        if (!isCandidateTitle(paper)) continue;
         const d = paper.doi ? String(paper.doi).toLowerCase() : "";
         const prev = d ? byDoi.get(d) : null;
         if (prev) {
@@ -1280,11 +1397,18 @@ async function handleSearchAcademicPapers(args: any) {
         exact.push(item);
         if (d) byDoi.set(d, item);
       }
-      const rank = { exact: true, similarity: 1 };
-      exact.sort((a, b) => compareCitationHits({ ...a, _rank: rank }, { ...b, _rank: rank }));
-      const ranked = exact.length
-        ? [...exact, ...papers.filter((paper: any) => !isExact(paper))].slice(0, limit)
+      for (const item of exact) item._rank = rankTitle(query, item.title || "");
+      shareCitationCounts(exact);
+      const ordered = sortTitleSearchHits(query, exact);
+      const chosen = ordered.filter((item: any) => item._titleCandidate);
+      const ranked = chosen.length
+        ? [...chosen, ...papers.filter((paper: any) => !chosen.includes(paper) && !isExact(paper))].slice(0, limit)
         : papers.slice(0, limit);
+      for (const item of ranked) {
+        delete item._rank;
+        delete item._rankCitations;
+        delete item._titleCandidate;
+      }
       let addedOpenAlex = false;
       const crossrefExact = papers.filter(isExact);
       for (const x of ranked) {

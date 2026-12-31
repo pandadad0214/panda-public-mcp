@@ -115,7 +115,7 @@ test("keyless OpenAlex 429 back-off does not block OpenAlex once an API key is c
     assert.equal(keyed.isError, false);
     assert.equal(keyed.payload.sources.openalex.found, true);
     assert.equal(keyed.payload.sources.openalex.rate_limited, undefined);
-    assert.equal(oaCalls, before + 1);
+    assert.equal(oaCalls, before + 2); // relevance search plus cited-by ranking lookup
   } finally {
     globalThis.fetch = orig;
   }

@@ -229,7 +229,7 @@ test("Crossref and OpenAlex requests carry mailto and identifying User-Agent", a
     assert.ok(seen.length >= 2);
     for (const s of seen) {
       assert.match(s.url, /mailto=support%40pandafederation\.com/);
-      assert.match(String(s.ua), /PandaFederationPublicMCP\/0\.2\.4.*mailto:support@pandafederation\.com/);
+      assert.match(String(s.ua), /PandaFederationPublicMCP\/0\.2\.5.*mailto:support@pandafederation\.com/);
     }
   } finally {
     globalThis.fetch = orig;
@@ -353,12 +353,12 @@ test("per-client fair-use limit returns 429 JSON with retry_after_seconds", asyn
   assert.ok(limited!.headers.get("retry-after"));
 });
 
-test("health and metadata report version 0.2.4 and limits", async () => {
+test("health and metadata report version 0.2.5 and limits", async () => {
   const { default: worker } = await import("../src/index.ts");
   const h: any = await (await (worker as any).fetch(new Request("https://mcp.pandafederation.com/health"), {})).json();
-  assert.equal(h.server.version, "0.2.4");
+  assert.equal(h.server.version, "0.2.5");
   const m: any = await (await (worker as any).fetch(new Request("https://mcp.pandafederation.com/metadata.json"), {})).json();
-  assert.equal(m.version, "0.2.4");
+  assert.equal(m.version, "0.2.5");
   assert.equal(m.quota_and_errors.client_fair_use.limit, 60);
   assert.ok(m.quota_and_errors.upstream_response_cache_ttl_seconds);
 });

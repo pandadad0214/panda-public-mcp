@@ -50,7 +50,7 @@ export function finalizeCitation(out: any): any {
   const positive = verdict === "OK" || verdict === "MATCH_FOUND";
   // Either scholarly source independently records retractions, so a successful fallback remains usable.
   // When one source fails, the result is marked single-source and is not cached.
-  const safeToCite = positive && !retracted && !concerns.length && !out.title_mismatch;
+  const safeToCite = positive && !retracted && !concerns.length && !out.title_mismatch && !out.title_collision;
   out.integrityCrossCheck = errors.length ? "single-source" : "complete";
 
   const rest = { ...out };
