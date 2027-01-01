@@ -1,4 +1,5 @@
 import { concernNotices, finalizeCitation, retractionTitle } from "./verdict.ts";
+import { findRelatedPreprints, relatedPreprintNote, crossrefPreprintHit, openalexPreprintHit, cleanVersionDoi } from "./preprints.ts";
 import { compareTitles, compareTitleRanks, compareCitationHits, shareCitationCounts, detectCrossrefRetraction, parseRetryAfter, rankTitle, sortTitleSearchHits, findTitleCollisions, prefixVariantTitle, findCitableVersion, originalPublication, citableVersionNote, isDominantTitleMatch, publicationTier, type TitleRank } from "./citation.ts";
 import { scanHiddenAiContent } from "./hidden.ts";
 import { assessRecallApplicability, engineProfileFromVpic } from "./vin.ts";
@@ -25,7 +26,7 @@ import {
 
 const SERVER_INFO = {
   name: "panda-public-mcp",
-  version: "0.2.7",
+  version: "0.2.8",
 };
 
 const SUPPORTED_PROTOCOL = "2025-03-26";
@@ -737,6 +738,10 @@ async function handleCheckCitation(args: any) {
     { doi: rawDoi.toLowerCase(), title: rawTitle.toLowerCase() },
     async () => {
       const out: any = { query: { doi: rawDoi || null, title: rawTitle || null }, sources: {}, verdict: "CHECK" };
+      let versionOa: any[] = [];
+      let versionCr: any[] = [];
+      let versionHits: any[] = [];
+      let versionSelected: any = null;
       let crFound = false;
       let crRateLimitErr: McpToolError | null = null;
       let crDoiNotFound = false;
@@ -747,6 +752,7 @@ async function handleCheckCitation(args: any) {
             `https://api.crossref.org/works/${encodeURIComponent(rawDoi)}?mailto=${encodeURIComponent(CROSSREF_MAILTO)}`,
           );
           const m = cr?.message || {};
+          versionCr.push(m);
           const retr = detectCrossrefRetraction(m);
           const officialTitle = m.title?.[0] || null;
           crFound = true;
@@ -766,8 +772,9 @@ async function handleCheckCitation(args: any) {
 
           // Cross-check OpenAlex too: some retractions are recorded only there.
           try {
-            const oa = await fetchJson(`https://api.openalex.org/works/doi:${encodeURIComponent(rawDoi)}?select=id,doi,title,display_name,is_retracted`);
+            const oa = await fetchJson(`https://api.openalex.org/works/doi:${encodeURIComponent(rawDoi)}?select=id,doi,title,display_name,is_retracted,publication_year,type,authorships,locations,ids`);
             if (oa && (oa.doi || oa.id)) {
+              versionOa.push(oa);
               out.sources.openalex = {
                 found: true,
                 doi: oa.doi ? String(oa.doi).replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, "") : rawDoi,
@@ -821,6 +828,7 @@ async function handleCheckCitation(args: any) {
               if (oa && (oa.doi || oa.id)) {
                 const oaTitle = oa.display_name || oa.title || null;
                 const oaDoi = oa.doi ? String(oa.doi).replace(/^https?:\/\/(dx\.)?doi\.org\//i, "") : rawDoi;
+                versionOa.push(oa);
                 crFound = true;
                 out.sources.openalex = {
                   found: true,
@@ -882,6 +890,7 @@ async function handleCheckCitation(args: any) {
         let crHits: any[] = [];
         let oaHits: any[] = [];
 
+        if (crRes.status === "fulfilled") versionCr.push(...(crRes.value?.message?.items || []).slice(0, 10));
         if (crRes.status === "fulfilled") {
           crHits = (crRes.value?.message?.items || []).slice(0, 10).map((w: any) => {
             const title = w.title?.[0] || null;
@@ -935,6 +944,7 @@ async function handleCheckCitation(args: any) {
           }
         }
 
+        if (oaRes.status === "fulfilled") versionOa.push(...(oaRes.value?.results || []).slice(0, 10));
         if (oaRes.status === "fulfilled") {
           oaHits = (oaRes.value?.results || []).slice(0, 10).map((w: any) => {
             const title = w.display_name || null;
@@ -988,6 +998,7 @@ async function handleCheckCitation(args: any) {
               const title = w.display_name || w.title || null;
               if (!title) continue;
               const rank = rankTitle(rawTitle, title);
+              if (rank.exact || prefixVariantTitle(rawTitle, title)) versionOa.push(w);
               if (!rank.exact && !prefixVariantTitle(rawTitle, title)) continue;
               const doi = w.doi ? String(w.doi).replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, "") : null;
               const key = doi ? "doi:" + doi.toLowerCase() : "oa:" + String(w.id || "");
@@ -1028,6 +1039,8 @@ async function handleCheckCitation(args: any) {
             out.sources.openalex.top_matches = oaHits;
           }
         }
+
+        versionHits = [...crHits, ...oaHits];
 
         // A DOI that Crossref says does not exist (404) is a definitive NOT_FOUND; never turn it into a rate-limit error.
         const doiDefinitelyMissing = Boolean(rawDoi && !crFound && crDoiNotFound);
@@ -1146,6 +1159,7 @@ async function handleCheckCitation(args: any) {
                 out.best_match.expression_of_concern = originalNoDoi.expression_of_concern;
               }
             }
+            if (tc.match || acceptedVariant) versionSelected = best.hit;
             if (best.hit.type) out.best_match.type = best.hit.type;
             if (!best.hit.doi && best.hit.openalex_id) out.best_match.openalex_id = best.hit.openalex_id;
             if ((out as any)._citedLookupFailed) {
@@ -1191,6 +1205,42 @@ async function handleCheckCitation(args: any) {
         out.verdict = "CHECK";
         out.warning = "One source could not be checked, so this result does not prove the paper does not exist.";
       }
+      // Annotate a published work with preprints recorded for the same paper.
+      let versionBest: any = out.best_match && versionSelected ? versionSelected : null;
+      if (rawDoi && crFound) {
+        versionBest = null;
+        if (out.verdict !== "TITLE_MISMATCH") {
+          if (versionCr[0]) versionBest = crossrefPreprintHit(versionCr[0]);
+          else if (versionOa[0]) versionBest = openalexPreprintHit(versionOa[0]);
+        }
+      }
+      if (versionBest) {
+        const bd = cleanVersionDoi(versionBest.doi);
+        const matches = (w: any) => Boolean(w) && (
+          (bd && cleanVersionDoi(w.doi) === bd) ||
+          (!bd && versionBest.openalex_id && w.id === versionBest.openalex_id)
+        );
+        const isPre = ["preprint", "posted-content"].includes(String(versionBest.type || "").toLowerCase()) || bd.startsWith("10.48550/arxiv.");
+        if (!isPre && out.sources?.openalex && !out.sources.openalex.error && (out.sources.openalex.found || versionOa.some(matches)) && !versionOa.some((w) => matches(w) && Array.isArray(w.locations))) {
+          const known = versionOa.find(matches);
+          const key = known?.id ? String(known.id).split("/").pop() : (bd ? "doi:" + encodeURIComponent(bd) : "");
+          if (key) {
+            try {
+              const detail = await fetchJson("https://api.openalex.org/works/" + key + "?select=id,doi,title,display_name,publication_year,type,authorships,locations,ids");
+              if (detail) versionOa.push(detail);
+            } catch {
+              // The version note is optional; keep the verified citation if this lookup fails.
+            }
+          }
+        }
+        const related = findRelatedPreprints(versionBest, versionHits, versionOa, versionCr);
+        if (related.length) {
+          out.related_preprints = related;
+          const note = relatedPreprintNote(related, versionBest.year);
+          out.version_note = out.version_note ? out.version_note + " " + note : note;
+        }
+      }
+
       delete (out as any)._citedLookupFailed;
       delete (out as any)._combinedTitleHits;
       out.free_browser_tool = "https://pandafederation.com/tools/citation-checker/";
@@ -1336,6 +1386,7 @@ async function handleSearchAcademicPapers(args: any) {
           throw crossrefErr;
         }
       }
+      const searchVersionOa: any[] = [];
       const papers = (data?.message?.items || []).slice(0, Math.max(limit, 10)).map((w: any) => ({
         title: w.title?.[0] || null,
         doi: w.DOI || null,
@@ -1353,8 +1404,9 @@ async function handleSearchAcademicPapers(args: any) {
       let oaRankingError = false;
       try {
         const oa = await fetchJson(
-          `https://api.openalex.org/works?search=${encodeURIComponent(query)}&per-page=${Math.max(limit, 10)}&select=id,doi,display_name,title,publication_year,cited_by_count,is_retracted,authorships,primary_location,type`,
+          `https://api.openalex.org/works?search=${encodeURIComponent(query)}&per-page=${Math.max(limit, 10)}&select=id,doi,display_name,title,publication_year,cited_by_count,is_retracted,authorships,primary_location,type,locations,ids`,
         );
+        searchVersionOa.push(...(oa?.results || []));
         oaPapers = (oa?.results || []).map((w: any) => ({
           title: w.display_name || w.title || null,
           doi: w.doi ? String(w.doi).replace(/^https?:\/\/(dx\.)?doi\.org\//i, "") : null,
@@ -1376,6 +1428,10 @@ async function handleSearchAcademicPapers(args: any) {
         const cited = await fetchJson(
           `https://api.openalex.org/works?search=${encodeURIComponent(query)}&sort=cited_by_count:desc&per-page=100&select=id,doi,display_name,title,publication_year,cited_by_count,is_retracted,authorships,primary_location,type`,
         );
+        searchVersionOa.push(...(cited?.results || []).filter((w: any) => {
+          const t = w.display_name || w.title || '';
+          return t && rankTitle(query, t).exact;
+        }));
         const seen = new Set(oaPapers.map((paper: any) => paper.doi ? "doi:" + String(paper.doi).toLowerCase() : "oa:" + String(paper.openalex_id || "")));
         for (const w of cited?.results || []) {
           const title = w.display_name || w.title || null;
@@ -1452,6 +1508,20 @@ async function handleSearchAcademicPapers(args: any) {
         delete item._rank;
         delete item._rankCitations;
         delete item._titleCandidate;
+      }
+      const searchVersionCr = (data?.message?.items || []).slice(0, Math.max(limit, 10));
+      for (let i = 0; i < ranked.length; i++) {
+        const paper: any = ranked[i];
+        if (!isExact(paper)) continue;
+        const related = findRelatedPreprints(paper, [...papers, ...oaPapers], searchVersionOa, searchVersionCr);
+        if (related.length) {
+          const note = relatedPreprintNote(related, paper.year);
+          ranked[i] = {
+            ...paper,
+            related_preprints: related,
+            version_note: paper.version_note ? paper.version_note + " " + note : note,
+          };
+        }
       }
       let addedOpenAlex = false;
       const crossrefExact = papers.filter(isExact);
